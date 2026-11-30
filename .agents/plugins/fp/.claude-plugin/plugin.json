@@ -1,0 +1,8 @@
+{
+  "name": "fp",
+  "description": "Agents for functional programming, starting with public API design",
+  "version": "0.1.0",
+  "author": {
+    "name": "Tyler Butler"
+  }
+}
