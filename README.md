@@ -298,6 +298,11 @@ Map storage errors inside your callback with `result.map_error`. A callback
 error takes precedence over a close error. Both bag modules provide the same
 helper. To keep `ShelfError`, pass `map_error: fn(error) { error }`.
 
+The scope closes as soon as the callback returns. With Public WriteBack
+or Public WriteThrough using `CallerManaged`, stop new writes and wait for
+active writers before returning. With serialized Public WriteThrough, a
+write queued after the close returns `Error(TableClosed)`.
+
 ### File metadata
 
 Because `save()` replaces the file, it must carry the file's access controls
@@ -385,8 +390,9 @@ Shelf uses decoder output when it loads data. A decoder that transforms
 values can change them on reload or reopening; a JSON decoder can reject
 the native values that shelf saved.
 
-For records, decode the native tuple fields, which start at index 1 after
-the constructor tag. See the
+For records, check the constructor tag and exact tuple size, not just the
+fields starting at index 1. Otherwise a legacy record with extra fields
+can pass decoding and lose those fields on close. See the
 [custom-record example](https://shelf.tylerbutler.com/advanced/schema-migration/#decoder-round-trips)
 and the runnable
 [`safe_resource` example](examples/src/shelf_examples/safe_resource.gleam).
@@ -395,7 +401,8 @@ Use a separate migration to change stored values.
 
 ## Error Handling
 
-All operations return `Result(value, ShelfError)` for storage failures.
+Table operations return `Result(value, ShelfError)` for storage failures.
+`with_table_config` maps scope failures to your application's error type.
 Exceptions raised by a `fold` callback propagate to the caller; they are not
 converted to `ShelfError`.
 

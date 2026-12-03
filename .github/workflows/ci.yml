@@ -27,11 +27,11 @@ jobs:
         run: |
           just audit-check
           rm -f priv/shelf.cdx.json
-          gleam format --check src test examples/src
+          gleam format --check src test examples/src examples/test
           gleam check
           gleam test
           gleam build --warnings-as-errors
-          (cd examples && gleam check)
+          (cd examples && gleam test)
 
       - name: Generate Shelf SBOM
         env:

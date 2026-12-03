@@ -60,11 +60,11 @@ audit-check:
 
 # Format source code
 format:
-    gleam format src test examples/src
+    gleam format src test examples/src examples/test
 
 # Check formatting without changes
 format-check:
-    gleam format --check src test examples/src
+    gleam format --check src test examples/src examples/test
 
 # Type check without building
 check:
@@ -108,9 +108,9 @@ clean:
 
 # === EXAMPLES ===
 
-# Type-check example applications
+# Compile example applications and run their regression tests
 check-examples:
-    cd examples && gleam check
+    cd examples && gleam test
 
 # Build example applications
 build-examples:

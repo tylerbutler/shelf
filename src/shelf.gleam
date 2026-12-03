@@ -43,19 +43,29 @@
 //// to change stored values.
 ////
 //// On the BEAM, a record is a tuple with its constructor tag at index 0.
-//// This decoder preserves a `User` record's fields:
+//// This decoder checks the whole tuple, so it rejects a different tag or
+//// an extra field instead of silently rewriting the record on close:
 ////
 //// ```gleam
+//// import gleam/dynamic
 //// import gleam/dynamic/decode
+//// import gleam/erlang/atom
 ////
 //// pub type User {
 ////   User(name: String, score: Int)
 //// }
 ////
 //// pub fn user_decoder() -> decode.Decoder(User) {
+////   let tag = atom.to_dynamic(atom.create("user"))
 ////   use name <- decode.field(1, decode.string)
 ////   use score <- decode.field(2, decode.int)
-////   decode.success(User(name, score))
+////   use stored <- decode.then(decode.dynamic)
+////   let user = User(name, score)
+////   let tuple = dynamic.array([tag, dynamic.string(name), dynamic.int(score)])
+////   case stored == tuple {
+////     True -> decode.success(user)
+////     False -> decode.failure(user, "User(name: String, score: Int)")
+////   }
 //// }
 //// ```
 ////
@@ -98,7 +108,8 @@
 //// process.
 ////
 //// **Writes** are owner-only by default (`Protected`). Use
-//// `access_mode(Public)` with `open_config` to allow other processes to write.
+//// `access_mode(Public)` with `open_config` or `with_table_config` to allow
+//// other processes to write.
 //// Public WriteThrough operations are serialized by default; see
 //// `WriteThroughConcurrency` for the caller-managed opt-out.
 ////
@@ -108,7 +119,8 @@
 ////
 //// ## Errors
 ////
-//// Operations return `Result` with `ShelfError` for failures.
+//// Table operations return `Result` with `ShelfError` for failures.
+//// `with_table_config` maps scope failures to your application's error type.
 
 import gleam/dynamic/decode
 import gleam/string

@@ -8,6 +8,11 @@ to open a table with a `Config` and close it after the callback. Scopes
 support WriteThrough, Public access, and the configured write coordination.
 Existing `with_table` signatures and defaults are unchanged.
 
+On serialized Public WriteThrough tables, writes queued behind the final
+close return `TableClosed` without changing the file, even if the save
+fails. For Public WriteBack or caller-managed Public WriteThrough, stop
+writers before the callback returns.
+
 The `map_error` callback converts open errors, close errors, and rescued
 callback panics to your application's error type. Callback errors take
 precedence over close errors. For callback and close failures, the table is

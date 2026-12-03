@@ -9,7 +9,9 @@
 ///    ensure the DETS write buffer is flushed to the OS.
 /// 3. **Configured scope** with WriteThrough, application errors, and a
 ///    decoder that preserves a native Gleam record.
+import gleam/dynamic
 import gleam/dynamic/decode
+import gleam/erlang/atom
 import gleam/io
 import gleam/result
 import gleam/string
@@ -20,7 +22,8 @@ type ApplicationError {
   StorageError(shelf.ShelfError)
 }
 
-type User {
+/// The native record stored in the configured table.
+pub type User {
   User(name: String, score: Int)
 }
 
@@ -136,10 +139,18 @@ fn pattern_2_save_reload() -> Nil {
   io.println("Manual save/reload cycle complete.")
 }
 
-fn user_decoder() -> decode.Decoder(User) {
+/// Accept only the native `User` tuple, without discarding stored fields.
+pub fn user_decoder() -> decode.Decoder(User) {
+  let tag = atom.to_dynamic(atom.create("user"))
   use name <- decode.field(1, decode.string)
   use score <- decode.field(2, decode.int)
-  decode.success(User(name, score))
+  use stored <- decode.then(decode.dynamic)
+  let user = User(name, score)
+  let tuple = dynamic.array([tag, dynamic.string(name), dynamic.int(score)])
+  case stored == tuple {
+    True -> decode.success(user)
+    False -> decode.failure(user, "User(name: String, score: Int)")
+  }
 }
 
 fn pattern_3_configured_table() -> Nil {

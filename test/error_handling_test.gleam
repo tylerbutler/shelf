@@ -7,6 +7,7 @@ import shelf/bag
 import shelf/duplicate_bag
 import shelf/internal
 import shelf/set
+import storage_safety_test
 import test_helper
 
 type ApplicationError {
@@ -173,13 +174,12 @@ pub fn configured_scope_maps_named_open_errors_test() -> Nil {
 }
 
 pub fn open_file_error_includes_table_name_test() -> Nil {
-  let directory = "/tmp/shelf_named_open_missing"
-  test_helper.delete_directory(directory)
+  use directory <- storage_safety_test.with_directory()
   let result =
     set.open(
       "accounts",
-      directory <> "/table.dets",
-      base_directory: "/tmp",
+      "missing/table.dets",
+      base_directory: directory,
       key: decode.string,
       value: decode.string,
     )
@@ -189,12 +189,11 @@ pub fn open_file_error_includes_table_name_test() -> Nil {
 }
 
 pub fn configured_scope_maps_panics_after_closing_test() -> Nil {
-  let path = "/tmp/shelf_configured_scope_panic.dets"
-  test_helper.cleanup(path)
+  use directory <- storage_safety_test.with_directory()
   let captured = process.new_subject()
   let result =
     set.with_table_config(
-      shelf.config("configured_panic", path, base_directory: "/tmp"),
+      shelf.config("configured_panic", "table.dets", base_directory: directory),
       key: decode.string,
       value: decode.string,
       map_error: fn(error) {
@@ -212,33 +211,24 @@ pub fn configured_scope_maps_panics_after_closing_test() -> Nil {
     )
   let assert Error(StorageError(shelf.ErlangError(detail))) = result
   assert string.contains(detail, "configured callback panic")
-  test_helper.cleanup(path)
 }
 
 pub fn configured_scope_maps_close_errors_test() -> Nil {
-  assert_configured_scope_close_failure(
-    "/tmp/shelf_configured_close_error",
-    Ok(Nil),
-  )
+  assert_configured_scope_close_failure(Ok(Nil))
 }
 
 pub fn configured_scope_preserves_domain_error_over_close_error_test() -> Nil {
-  assert_configured_scope_close_failure(
-    "/tmp/shelf_configured_domain_error",
-    Error(Rejected),
-  )
+  assert_configured_scope_close_failure(Error(Rejected))
 }
 
 fn assert_configured_scope_close_failure(
-  directory: String,
   callback_result: Result(Nil, ApplicationError),
 ) -> Nil {
-  let path = directory <> "/table.dets"
-  test_helper.prepare_retry_directory(directory, path)
+  use directory <- storage_safety_test.with_directory()
   let captured = process.new_subject()
   let result =
     set.with_table_config(
-      shelf.config("configured_close", path, base_directory: "/tmp"),
+      shelf.config("configured_close", "table.dets", base_directory: directory),
       key: decode.string,
       value: decode.string,
       map_error: fn(error) {
@@ -252,25 +242,25 @@ fn assert_configured_scope_close_failure(
         let assert Ok(Nil) = set.insert(table, "key", "unsaved")
         let guardian = guardian_test.extract_guardian_set(table)
         process.send(captured, #(table, guardian, process.monitor(guardian)))
-        test_helper.make_directory_read_only(directory)
+        // The snapshot cannot read the original file's metadata, even as root.
+        let assert Ok(Nil) = test_helper.delete_file(directory <> "/table.dets")
+        let assert Error(shelf.FileError(_)) = set.save(table)
         callback_result
       },
     )
-  test_helper.make_directory_writable(directory)
   let assert Ok(#(table, guardian, monitor)) =
     process.receive(captured, within: 1000)
   let assert Error(shelf.TableClosed) = set.size(table)
   test_helper.await_guardian(monitor, guardian)
   case callback_result {
     Ok(Nil) -> {
-      let assert Error(StorageError(shelf.ErlangError(detail))) = result
-      assert string.contains(detail, "eacces")
+      let assert Error(StorageError(shelf.FileError(detail))) = result
+      assert string.contains(detail, "enoent")
     }
     Error(error) -> {
       assert result == Error(error)
     }
   }
-  test_helper.cleanup_retry_directory(directory, path)
 }
 
 pub fn preserves_panic_detail_when_final_close_also_fails_test() -> Nil {

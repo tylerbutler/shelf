@@ -176,6 +176,10 @@ pub fn with_table(
 /// errors, and rescued callback panics into your application's error type.
 /// Map errors from table operations inside the callback yourself.
 ///
+/// For Public WriteBack or caller-managed Public WriteThrough, stop new
+/// writes and wait for active writers before the callback returns. With
+/// serialized Public WriteThrough, writes queued after close get `TableClosed`.
+///
 /// A callback error takes precedence over a close error. On a failed final
 /// save, the table is released and unsaved changes are lost, as with
 /// `with_table`. The error mapper runs after cleanup for callback and close
@@ -198,10 +202,16 @@ pub fn with_table_config(
   map_error map_error: fn(ShelfError) -> error,
   fun fun: fn(PersistentSet(k, v)) -> Result(a, error),
 ) -> Result(a, error) {
-  internal.generic_with_table(
+  internal.mapped_with_table(
     fn() { open_config(config, key: key_decoder, value: value_decoder) },
-    close,
-    fn(table) { internal.cleanup(table.ets, table.dets, table.guardian) },
+    fn(table) {
+      internal.scoped_close(
+        table.ets,
+        table.dets,
+        table.guardian,
+        table.strategy,
+      )
+    },
     map_error,
     fun,
   )

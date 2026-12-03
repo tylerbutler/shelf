@@ -24,19 +24,31 @@ can reject the native records that shelf saved. Shelf does not run decoders
 on writes or enforce this rule at runtime.
 
 On the BEAM, a record is a tuple with its constructor tag at index 0.
-This decoder reads the fields of a native `User` record:
+`decode.field` checks the requested field, not the size or tag of the tuple.
+This decoder also compares the whole stored value with the expected tuple.
+It rejects older records with a different tag or an extra field, so closing
+the table cannot silently save them as `User`:
 
 ```gleam
+import gleam/dynamic
 import gleam/dynamic/decode
+import gleam/erlang/atom
 
 pub type User {
   User(name: String, score: Int)
 }
 
 pub fn user_decoder() -> decode.Decoder(User) {
+  let tag = atom.to_dynamic(atom.create("user"))
   use name <- decode.field(1, decode.string)
   use score <- decode.field(2, decode.int)
-  decode.success(User(name, score))
+  use stored <- decode.then(decode.dynamic)
+  let user = User(name, score)
+  let tuple = dynamic.array([tag, dynamic.string(name), dynamic.int(score)])
+  case stored == tuple {
+    True -> decode.success(user)
+    False -> decode.failure(user, "User(name: String, score: Int)")
+  }
 }
 ```
 

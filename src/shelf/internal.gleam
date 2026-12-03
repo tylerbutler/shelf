@@ -288,30 +288,66 @@ fn ffi_reload_atomic(
   decoder_fn: fn(Dynamic) -> Result(#(k, v), List(decode.DecodeError)),
 ) -> Result(Nil, ShelfError)
 
-/// Shared with_table implementation: open, run callback (with panic rescue),
-/// then close. Unlike explicit close, a scope cannot leave a retryable handle
-/// behind: force cleanup on close failure, preserving the original error.
-/// Preserves crash detail from the rescue FFI.
+/// Keep the four-argument export for already-compiled table wrappers.
 @internal
 pub fn generic_with_table(
   open_fn: fn() -> Result(table, ShelfError),
   close_fn: fn(table) -> Result(Nil, ShelfError),
   cleanup_fn: fn(table) -> Result(Nil, ShelfError),
+  fun: fn(table) -> Result(a, ShelfError),
+) -> Result(a, ShelfError) {
+  mapped_with_table(
+    open_fn,
+    fn(table) { cleanup_on_error(close_fn(table), fn() { cleanup_fn(table) }) },
+    fn(error) { error },
+    fun,
+  )
+}
+
+fn cleanup_on_error(
+  outcome: Result(a, ShelfError),
+  force_cleanup: fn() -> Result(Nil, ShelfError),
+) -> Result(a, ShelfError) {
+  case outcome {
+    Ok(_) -> outcome
+    Error(_) -> {
+      let _ = force_cleanup()
+      outcome
+    }
+  }
+}
+
+/// A scope cannot return a retryable handle. Hold its lifecycle ticket
+/// through both the final save and any forced teardown.
+@internal
+pub fn scoped_close(
+  ets: EtsReference,
+  dets: DetsReference,
+  guardian: GuardianReference,
+  strategy: WriteStrategy,
+) -> Result(Nil, ShelfError) {
+  let force_cleanup = fn() { cleanup(ets, dets, guardian) }
+  let admission = {
+    use <- with_access(ets, strategy, Lifecycle)
+    Ok(cleanup_on_error(close(ets, dets, guardian), force_cleanup))
+  }
+  // Only an admission error needs the ungated fallback. Cleanup checks the
+  // original ETS owner/lifetime before touching DETS.
+  cleanup_on_error(admission, force_cleanup) |> result.flatten
+}
+
+/// Run the callback with panic rescue, then finalize the scope before
+/// calling the user's error mapper. Callback failures take precedence.
+@internal
+pub fn mapped_with_table(
+  open_fn: fn() -> Result(table, ShelfError),
+  scoped_close_fn: fn(table) -> Result(Nil, ShelfError),
   map_error: fn(ShelfError) -> error,
   fun: fn(table) -> Result(a, error),
 ) -> Result(a, error) {
   use table <- result.try(open_fn() |> result.map_error(map_error))
   let callback_result = rescue(fn() { fun(table) })
-  let close_result = case close_fn(table) {
-    Ok(Nil) -> Ok(Nil)
-    Error(close_error) -> {
-      // Cleanup checks the original ETS handle before touching DETS, so a
-      // callback that closed and reopened the path cannot lose its new table.
-      let _ = cleanup_fn(table)
-      Error(close_error)
-    }
-  }
-  // Run the caller's error mapper only after releasing the table.
+  let close_result = scoped_close_fn(table)
   case callback_result {
     Error(crash_detail) -> Error(map_error(shelf.ErlangError(crash_detail)))
     Ok(Error(error)) -> Error(error)

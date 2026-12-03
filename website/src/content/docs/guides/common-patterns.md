@@ -178,3 +178,9 @@ calls your error mapper.
 
 Both bag modules provide `with_table_config` with the same arguments.
 Pass `map_error: fn(error) { error }` to keep `ShelfError`.
+
+The callback's return starts the final close. With Public WriteBack or
+Public WriteThrough using `CallerManaged`, stop new writes and wait for
+active writers before returning, including when returning an error.
+Serialized Public WriteThrough puts the close in the write queue; writers
+queued after it get `Error(TableClosed)`.

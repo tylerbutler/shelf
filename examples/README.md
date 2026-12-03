@@ -7,8 +7,8 @@ These examples also serve as compile-time regression tests — breaking API chan
 ## Running
 
 ```bash
-# Type-check all examples (used in CI)
-cd examples && gleam check
+# Build the examples and check the native record decoder (used in CI)
+cd examples && gleam test
 
 # Build all examples
 cd examples && gleam build
@@ -26,7 +26,7 @@ cd examples && gleam run -m shelf_examples/key_value_cache
 | [`tag_index`](src/shelf_examples/tag_index.gleam) | `PersistentBag` | Multiple values per key, deduplication, delete_object, delete_key |
 | [`event_log`](src/shelf_examples/event_log.gleam) | `PersistentDuplicateBag` | Duplicate preservation, fold, size, to_list, delete_object |
 | [`hit_counter`](src/shelf_examples/hit_counter.gleam) | `PersistentSet` | Atomic counters (update_counter), increment/decrement, fold aggregation |
-| [`safe_resource`](src/shelf_examples/safe_resource.gleam) | `PersistentSet` | with_table auto-close, save/reload checkpoints, sync |
+| [`safe_resource`](src/shelf_examples/safe_resource.gleam) | `PersistentSet` | Scoped cleanup, save/reload checkpoints, application errors, native record decoding |
 | [`schema_migration`](src/shelf_examples/schema_migration.gleam) | `PersistentSet` | Evolving the value type between app versions: temp shelf table + atomic file rename |
 
 ### key_value_cache
@@ -54,9 +54,10 @@ A page hit counter using `PersistentSet` atomic counters. Demonstrates `update_c
 
 ### safe_resource
 
-Demonstrates two resource management patterns:
+Demonstrates three resource management patterns:
 1. **`with_table`** — automatic open/close via callback, guaranteed cleanup
 2. **Manual save/reload** — checkpoint data with `save()`, undo unsaved changes with `reload()`, and flush to disk with `sync()`
+3. **`with_table_config`** — use WriteThrough with an application error type and reopen a native `User` record without changing its shape
 
 ### schema_migration
 
