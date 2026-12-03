@@ -11,8 +11,9 @@ WriteThrough sends each change to DETS before updating ETS. When you reopen a
 table, your decoders validate the saved data before loading it into memory.
 
 Use Shelf for local persistence when your data fits in memory and each DETS file
-stays below 2 GB. One process owns each table and handles writes; other processes
-can read it. Shelf does not provide transactions, replication, or durability
+stays below 2 GB. By default, one process handles writes; other processes
+can read it. Public tables also allow cross-process writes.
+Shelf does not provide transactions, replication, or durability
 guarantees against OS crashes and power loss.
 
 ## Quick Start
@@ -216,8 +217,8 @@ periodic timer, every N writes, or clean shutdown.
 
 ### WriteThrough
 
-Every write goes to DETS before ETS. If the DETS write fails, ETS does not
-change, so the two never disagree:
+Writes go to DETS before ETS, except counters, which increment ETS first and
+roll back on a DETS failure:
 
 ```gleam
 let config =
@@ -304,21 +305,40 @@ gives the exact guarantee of each call.
 
 ## Process Ownership
 
-The process that calls `open()` owns the table. Shelf creates the ETS table
-as `protected`, so any process can read it, but only the owner can write or
-manage it (`insert`, `delete_*`, `update_counter`, `save`, `reload`, `sync`,
-`close`). Calls from other processes return `Error(NotOwner)`. For a
-long-running application, open the table in a supervised process and send
-it your write requests.
+The process that calls `open()` owns the table. By default (`Protected`),
+any process can read it, but only the owner can write. Use `Public` with
+`open_config` to allow cross-process writes:
+
+```gleam
+let config =
+  shelf.config("shared", "shared.dets", base_directory: "/app/data")
+  |> shelf.access_mode(shelf.Public)
+  |> shelf.write_mode(shelf.WriteThrough)
+
+let assert Ok(table) = set.open_config(config, decode.string, decode.int)
+```
+
+Public WriteThrough serializes complete mutations per table by default.
+Owner lifecycle calls (`save`, `reload`, `sync`, `close`) use the same lock,
+but remain owner-only; other processes get `Error(NotOwner)`.
+Reads remain direct ETS reads.
+
+To supply your own coordination, select
+`shelf.write_through_concurrency(shelf.CallerManaged)`. Your application must
+then prevent overlapping mutations and lifecycle calls, or ETS and DETS can
+disagree. This setting has no effect on Protected or WriteBack tables.
+Public WriteBack uses native ETS concurrency; stop writers before saving,
+reloading, or closing.
 
 The owner's life decides the table's life. If the owner crashes, ETS deletes
 the table and unsaved data is lost, but the DETS file stays, and the next
 `open()` loads it again.
 
-Because only the owner writes, writes never race each other. Readers in other
-processes, however, see each write as soon as ETS applies it, so they can see
-a multi-key update half-done. Shelf has no transactions. If readers must
-never see a partial update, send their reads through the owner as well.
+Serialization orders Shelf operations; it does not make paired ETS/DETS
+writes crash-atomic. If a writer exits between the two updates, they can
+disagree; after stopping writers, the owner can reload from DETS.
+Readers can still see partial multi-key changes or reloads. If readers must
+never see partial updates, coordinate their reads through the owner as well.
 
 The website covers the details at
 [Process Ownership](https://shelf.tylerbutler.com/advanced/limitations/#process-ownership).

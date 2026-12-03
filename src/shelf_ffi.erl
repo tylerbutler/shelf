@@ -1,7 +1,8 @@
 -module(shelf_ffi).
 -include_lib("kernel/include/file.hrl").
 -export([
-    open_no_load/3,
+    open_no_load/3, open_no_load/4,
+    with_write_access/4, with_lifecycle_access/4,
     close/3, cleanup/3,
     insert/3, insert_list/3, insert_new/3,
     lookup_set/2, lookup_bag/2, member/2,
@@ -10,7 +11,7 @@
     save/2, sync_dets/1, sync_dets/2,
     update_counter/3,
     dets_fold_into_ets_strict/3,
-    validate_owner/1,
+    validate_owner/1, validate_write_access/1,
     dets_insert/3, dets_insert_list/3,
     dets_delete_key/3, dets_delete_object/4, dets_delete_all/2,
     reload_atomic/3,
@@ -221,7 +222,11 @@ retain_current_identity(Path, Name) ->
 %% Creates an ETS table + opens a DETS file but does NOT load DETS into ETS.
 %% Used by the validated loading path where Gleam decodes entries before insertion.
 
-open_no_load(_Name, Path, Type) ->
+open_no_load(Name, Path, Type) ->
+    open_no_load(Name, Path, Type, protected).
+
+open_no_load(_Name, Path, Type, AccessMode)
+        when AccessMode =:= protected; AccessMode =:= public ->
     ensure_registry(),
     Owner = self(),
     Lifetime = make_ref(),
@@ -251,7 +256,7 @@ open_no_load(_Name, Path, Type) ->
     receive
         {Name, reserved} ->
             demonitor(Monitor, [flush]),
-            open_reserved(Path, Type, Name, Guardian);
+            open_reserved(Path, Type, AccessMode, Name, Guardian);
         {Name, {error, _} = Error} ->
             demonitor(Monitor, [flush]),
             Error;
@@ -259,7 +264,7 @@ open_no_load(_Name, Path, Type) ->
             exit({shelf_guardian_failed, Reason})
     end.
 
-open_reserved(Path, Type, Name, Guardian) ->
+open_reserved(Path, Type, AccessMode, Name, Guardian) ->
     %% OTP 27 DETS requires a charlist filename (file:* accepts binaries).
     case dets:open_file(Name, [
         {file, unicode:characters_to_list(Path)}, {type, Type}, {repair, true}
@@ -269,7 +274,7 @@ open_reserved(Path, Type, Name, Guardian) ->
             %% the node-local opening lock, and before any user decoding.
             case snapshot_request(Guardian, finish_open) of
                 ok ->
-                    Ets = ets:new(shelf_ets, [Type, protected, {keypos, 1}, {read_concurrency, true}]),
+                    Ets = ets:new(shelf_ets, [Type, AccessMode, {keypos, 1}, {read_concurrency, true}]),
                     {ok, {Ets, Dets, Guardian}};
                 {error, _} = Error ->
                     _ = dets:close(Dets),
@@ -955,6 +960,84 @@ validate_owner(Ets) ->
         {error, _} = Error -> Error
     end.
 
+%% Data mutations may also be performed by non-owners of public tables.
+%% Keep this separate from check_owner: lifecycle operations remain owner-only.
+check_write_access(Ets) ->
+    case check_owner(Ets) of
+        ok -> ok;
+        {error, table_closed} = Error -> Error;
+        {error, not_owner} ->
+            case ets:info(Ets, protection) of
+                public -> ok;
+                undefined -> {error, table_closed};
+                _ -> {error, not_owner}
+            end
+    end.
+
+validate_write_access(Ets) ->
+    case check_write_access(Ets) of
+        ok -> {ok, nil};
+        {error, _} = Error -> Error
+    end.
+
+%% Fun is a zero-argument Gleam callback returning Result(a, ShelfError).
+%% Invoke it in the requesting process and preserve both its result and any
+%% exception. Protected and write-back operations never acquire a lock.
+with_write_access(Ets, WriteMode, Concurrency, Fun) ->
+    with_access(Ets, WriteMode, Concurrency, Fun, fun check_write_access/1).
+
+with_lifecycle_access(Ets, WriteMode, Concurrency, Fun) ->
+    with_access(Ets, WriteMode, Concurrency, Fun, fun check_owner/1).
+
+with_access(Ets, WriteMode, Concurrency, Fun, Check)
+        when (WriteMode =:= write_back orelse WriteMode =:= write_through),
+             (Concurrency =:= serialized orelse Concurrency =:= caller_managed),
+             is_function(Fun, 0) ->
+    case Check(Ets) of
+        {error, _} = Error -> Error;
+        ok when WriteMode =:= write_through, Concurrency =:= serialized ->
+            case ets:info(Ets, protection) of
+                public -> with_access_lock(Ets, Fun, Check);
+                undefined -> {error, table_closed};
+                _ -> Fun()
+            end;
+        ok -> Fun()
+    end.
+
+with_access_lock(Ets, Fun, Check) ->
+    %% global locks are not reference-counted for the same requester.
+    %% User callbacks (notably reload decoders) can reenter this gate, so
+    %% only the outermost scope may acquire/release it. The marker belongs
+    %% solely to this process and this unnamed table's lifetime.
+    Marker = {?MODULE, write_access_lock, Ets},
+    case get(Marker) of
+        held -> checked_access_callback(Ets, Fun, Check);
+        undefined -> with_outer_access_lock(Ets, Fun, Check, Marker)
+    end.
+
+with_outer_access_lock(Ets, Fun, Check, Marker) ->
+    %% An unnamed ETS reference is unique to this table lifetime. Both
+    %% lifecycle and mutation wrappers use the same node-local resource.
+    %% OTP monitors the requesting process and releases the lock on death.
+    %% Acquisition waits indefinitely, like native synchronous DETS I/O.
+    Lock = {{shelf_write_access, Ets}, self()},
+    true = global:set_lock(Lock, [node()]),
+    try
+        put(Marker, held),
+        checked_access_callback(Ets, Fun, Check)
+    after
+        erase(Marker),
+        global:del_lock(Lock, [node()])
+    end.
+
+checked_access_callback(Ets, Fun, Check) ->
+    %% Recheck after waiting AND on reentry: a callback may have closed the
+    %% table or changed its protection since the outer scope acquired it.
+    case Check(Ets) of
+        ok -> Fun();
+        {error, _} = Error -> Error
+    end.
+
 %% Atomic save: snapshot ETS to a temp DETS file, then rename over the original.
 %% This prevents data loss if the process is killed mid-save.
 save(Ets, {shelf_dets, _Owner, _Lifetime, Guardian} = Dets) ->
@@ -1144,25 +1227,27 @@ update_counter(Ets, Key, Increment) ->
     try {ok, ets:update_counter(Ets, Key, Increment)}
     catch
         error:badarg ->
-            case ets:info(Ets, owner) of
-                undefined ->
-                    {error, table_closed};
-                OwnerPid when OwnerPid =:= self() ->
-                    %% Owner, so badarg is a data problem
-                    case ets:lookup(Ets, Key) of
-                        [] -> {error, not_found};
-                        _ -> {error, {erlang_error, <<"update_counter failed: value is not an integer">>}}
-                    end;
-                _OtherPid ->
-                    {error, not_owner}
+            case check_write_access(Ets) of
+                ok -> counter_data_error(Ets, Key);
+                {error, _} = Error -> Error
             end;
         _:Reason -> {error, classify_ets_error(Ets, Reason)}
+    end.
+
+counter_data_error(Ets, Key) ->
+    try ets:lookup(Ets, Key) of
+        [] -> {error, not_found};
+        _ -> {error, {erlang_error, <<"update_counter failed: value is not an integer">>}}
+    catch
+        %% A public table's owner may exit between the permission check
+        %% and lookup. Do not leak that race as an unhandled badarg.
+        error:badarg -> {error, classify_ets_error(Ets, badarg)}
     end.
 
 %% ── Targeted DETS operations (for WriteThrough mode) ────────────────────
 
 dets_insert(Ets, Dets, Object) ->
-    case check_owner(Ets) of
+    case check_write_access(Ets) of
         ok -> dets_insert_validated(Dets, Object);
         {error, _} = Error -> Error
     end.
@@ -1179,7 +1264,7 @@ dets_insert_list(Ets, Dets, Objects) ->
     dets_insert(Ets, Dets, Objects).
 
 dets_delete_key(Ets, Dets, Key) ->
-    case check_owner(Ets) of
+    case check_write_access(Ets) of
         ok -> dets_delete_key_validated(Dets, Key);
         {error, _} = Error -> Error
     end.
@@ -1193,7 +1278,7 @@ dets_delete_key_validated(Dets, Key) ->
     end.
 
 dets_delete_object(Ets, Dets, Key, Value) ->
-    case check_owner(Ets) of
+    case check_write_access(Ets) of
         ok -> dets_delete_object_validated(Dets, Key, Value);
         {error, _} = Error -> Error
     end.
@@ -1207,7 +1292,7 @@ dets_delete_object_validated(Dets, Key, Value) ->
     end.
 
 dets_delete_all(Ets, Dets) ->
-    case check_owner(Ets) of
+    case check_write_access(Ets) of
         ok -> dets_delete_all_validated(Dets);
         {error, _} = Error -> Error
     end.
@@ -1242,20 +1327,13 @@ translate_error({error, Reason}) -> translate_error(Reason);
 translate_error(Reason) ->
     {erlang_error, list_to_binary(io_lib:format("~p", [Reason]))}.
 
-%% Classify an ETS badarg error: is the table closed, or is the caller
-%% not the owner?  For `protected` tables, writes from non-owners raise
-%% badarg just like a deleted table does.
+%% Public non-owners have the same data-error classification as the owner.
+%% Protected non-owner writes raise badarg just like a deleted table does.
 classify_ets_error(Ets, badarg) ->
-    case ets:info(Ets, owner) of
-        undefined ->
-            %% Table doesn't exist — genuinely closed / deleted
-            table_closed;
-        OwnerPid when OwnerPid =:= self() ->
-            %% We are the owner but still got badarg — bad arguments
+    case check_write_access(Ets) of
+        ok ->
             {erlang_error, <<"ETS badarg: invalid arguments">>};
-        _OtherPid ->
-            %% Table exists but we aren't the owner
-            not_owner
+        {error, Reason} -> Reason
     end;
 classify_ets_error(_Ets, Reason) ->
     translate_error(Reason).

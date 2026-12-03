@@ -57,7 +57,7 @@ read_raw_dets(Path, Type) ->
 
 %% Corrupt only native DETS, leaving live ETS unchanged for reload tests.
 %% Use the actual opaque handle's DETS identity, not a path registry lookup.
-insert_raw_dets({Kind, _Ets, Dets, _Guardian, _WriteMode, _Decoder}, Entry)
+insert_raw_dets({Kind, _Ets, Dets, _Guardian, _WriteMode, _Decoder, _Concurrency}, Entry)
         when Kind =:= persistent_set;
              Kind =:= persistent_bag;
              Kind =:= persistent_duplicate_bag ->

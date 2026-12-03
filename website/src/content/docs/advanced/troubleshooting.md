@@ -71,17 +71,19 @@ for exactly which calls advance data past which layer.
 
 ## Can I share a table across processes?
 
-Reads, yes. Writes, no — at least not directly.
+Yes. Any process can read, and Public tables also allow cross-process writes.
 
-shelf creates ETS tables as `protected`, so any process in the same node
+shelf creates ETS tables as `protected` by default, so any process in the same node
 can call read operations (`lookup`, `member`, `size`, `to_list`, `fold`)
-on a table handle the owner gives them. Write and lifecycle operations
-(`insert`, `delete_*`, `update_counter`, `save`, `reload`, `sync`,
-`close`) return `Error(NotOwner)` from any process that isn't the owner.
+on a table handle the owner gives them. Configure
+`shelf.access_mode(shelf.Public)` with `open_config` to permit writes from
+other processes. Lifecycle operations (`save`, `reload`, `sync`, `close`)
+still return `Error(NotOwner)` from any process that isn't the owner.
 
 The standard pattern is to run a single supervised actor that owns the
 table and forwards mutation requests; readers consume the handle directly
-without going through the actor. See
+without going through the actor. Public WriteThrough also supports
+[serialized or caller-managed coordination](/guides/write-modes/#public-writethrough-coordination). See
 [Process Ownership](/advanced/limitations/#process-ownership).
 
 ## Why is my first `open()` slow on a large table?
