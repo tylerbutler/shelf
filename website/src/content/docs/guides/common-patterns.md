@@ -104,8 +104,9 @@ let assert Ok(Nil) = set.delete_object(from: t, key: "key", value: "value")
 ## Atomic counters
 
 The table owner can use `update_counter` to add to an integer value without
-a separate lookup and insert. Like other writes, this operation is owner-only.
-Producers in other processes must send increment requests to the owner.
+a separate lookup and insert. Like other writes, this operation is owner-only
+by default. Public tables also permit other processes to increment counters;
+see [WriteThrough coordination](/guides/write-modes/#public-writethrough-coordination).
 
 ```gleam
 let assert Ok(Nil) = set.insert(into: t, key: "page_views", value: 0)

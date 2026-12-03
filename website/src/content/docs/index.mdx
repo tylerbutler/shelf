@@ -67,7 +67,8 @@ loss. Read [write modes](/guides/write-modes/) before choosing a save schedule.
 Use shelf when you need local persistence with in-memory reads, your data fits
 in memory, and each DETS file stays below 2 GB. Choose a set for unique keys,
 a bag for distinct values per key, or a duplicate bag to keep repeated pairs.
-One owner process handles writes; other processes can read the table.
+By default, one owner process handles writes; other processes can read.
+Public access also permits cross-process writes.
 
 If you only need ETS, [bravo](https://hexdocs.pm/bravo) wraps it without disk
 persistence. If you only need DETS, [slate](https://hexdocs.pm/slate) wraps it

@@ -80,7 +80,7 @@ this transfer; reload is not a transaction.
 let assert Ok(Nil) = set.reload(table)
 ```
 
-**When to use**: In WriteBack mode, use `reload()` to discard in-memory changes and revert to the last saved state. In WriteThrough mode, ETS and DETS are always in sync, so `reload()` is rarely needed.
+**When to use**: In WriteBack mode, use `reload()` to discard in-memory changes and revert to the last saved state. In WriteThrough mode, it can restore ETS after an interrupted paired write. Stop writers first; see [public WriteThrough coordination](/guides/write-modes/#public-writethrough-coordination).
 
 ## sync
 

@@ -64,13 +64,16 @@
 /// supervised.
 ///
 /// **Reads** (`lookup`, `member`, `to_list`, `fold`, `size`) work from any
-/// process — ETS tables are created as `protected`.
+/// process.
 ///
-/// **Writes and lifecycle** (`insert`, `delete_*`, `update_counter`, `save`,
-/// `reload`, `sync`, `close`) are restricted to the owner process. Non-owner
-/// attempts return `Error(NotOwner)`. If you need cross-process writes, wrap
-/// the table in a supervised actor/server that owns the table and forwards
-/// mutation requests.
+/// **Writes** are owner-only by default (`Protected`). Use
+/// `access_mode(Public)` with `open_config` to allow other processes to write.
+/// Public WriteThrough operations are serialized by default; see
+/// `WriteThroughConcurrency` for the caller-managed opt-out.
+///
+/// **Lifecycle** (`save`, `reload`, `sync`, `close`) remains owner-only.
+/// Non-owner attempts return `Error(NotOwner)`. With Public WriteBack,
+/// stop writers before saving, reloading, or closing.
 ///
 /// ## Errors
 ///
@@ -85,12 +88,10 @@ pub type ShelfError {
   KeyAlreadyPresent
   /// Table has been closed or doesn't exist
   TableClosed
-  /// The calling process is not the table owner.
+  /// The calling process does not have permission for this operation.
   ///
-  /// ETS tables are `protected` — only the process that called `open()`
-  /// can perform writes and lifecycle operations. Other processes can
-  /// read freely. Wrap the table in a supervised actor/server if you
-  /// need cross-process writes.
+  /// Protected tables require the owner for writes. Lifecycle operations
+  /// require the owner even for Public tables. Reads work from any process.
   NotOwner
   /// A storage file could not be found, created, opened, or removed,
   /// or its filesystem identity could not be established.
@@ -130,6 +131,30 @@ pub type WriteMode {
   WriteThrough
 }
 
+/// Controls which processes can write to a table.
+pub type AccessMode {
+  /// Any process can read; only the owner can write (default).
+  Protected
+  /// Any process can read and write. Lifecycle operations remain owner-only.
+  Public
+}
+
+/// Controls coordination for Public WriteThrough tables.
+///
+/// Has no effect on Protected or WriteBack tables. Reads always use ETS
+/// directly. Neither option provides reader transactions or crash-atomic
+/// updates across ETS and DETS.
+pub type WriteThroughConcurrency {
+  /// Serialize complete writes and owner lifecycle operations per table
+  /// (default). This prevents concurrent writers from updating ETS and DETS
+  /// in different orders, at the cost of lock overhead.
+  Serialized
+  /// Skip Shelf's lock. The application must serialize mutations and
+  /// lifecycle operations, or ETS and DETS can disagree. Native ETS atomicity
+  /// alone does not protect compound WriteThrough operations.
+  CallerManaged
+}
+
 /// Configuration for opening a persistent table.
 pub opaque type Config {
   Config(
@@ -141,10 +166,12 @@ pub opaque type Config {
     base_directory: String,
     /// When to persist writes to disk
     write_mode: WriteMode,
+    access_mode: AccessMode,
+    write_through_concurrency: WriteThroughConcurrency,
   )
 }
 
-/// Create a config with defaults (WriteBack mode).
+/// Create a config with defaults (WriteBack, Protected, Serialized).
 ///
 /// The `name` is a diagnostic label for the table — it is not used as an
 /// ETS table name and does not need to be unique. Multiple tables can
@@ -163,7 +190,14 @@ pub fn config(
   path path: String,
   base_directory base_directory: String,
 ) -> Config {
-  Config(name:, path:, base_directory:, write_mode: WriteBack)
+  Config(
+    name:,
+    path:,
+    base_directory:,
+    write_mode: WriteBack,
+    access_mode: Protected,
+    write_through_concurrency: Serialized,
+  )
 }
 
 /// Set the write mode on a config.
@@ -177,6 +211,29 @@ pub fn config(
 ///
 pub fn write_mode(config config: Config, mode mode: WriteMode) -> Config {
   Config(..config, write_mode: mode)
+}
+
+/// Set which processes may write. Defaults to Protected.
+///
+/// ```gleam
+/// let config =
+///   shelf.config("shared", "shared.dets", base_directory: "/app/data")
+///   |> shelf.access_mode(shelf.Public)
+///   |> shelf.write_mode(shelf.WriteThrough)
+/// ```
+pub fn access_mode(config config: Config, mode mode: AccessMode) -> Config {
+  Config(..config, access_mode: mode)
+}
+
+/// Set coordination for Public WriteThrough tables. Defaults to Serialized.
+///
+/// Choose CallerManaged only when the application coordinates all mutations
+/// and lifecycle operations. Has no effect on Protected or WriteBack tables.
+pub fn write_through_concurrency(
+  config config: Config,
+  mode mode: WriteThroughConcurrency,
+) -> Config {
+  Config(..config, write_through_concurrency: mode)
 }
 
 /// Remove one abandoned `.shelf-save-<pid>-<counter>` directory.
@@ -243,6 +300,18 @@ pub fn get_base_directory(config: Config) -> String {
 @internal
 pub fn get_write_mode(config: Config) -> WriteMode {
   config.write_mode
+}
+
+@internal
+pub fn get_access_mode(config: Config) -> AccessMode {
+  config.access_mode
+}
+
+@internal
+pub fn get_write_through_concurrency(
+  config: Config,
+) -> WriteThroughConcurrency {
+  config.write_through_concurrency
 }
 
 /// Validate that a path is safe and resolve it against the base directory.

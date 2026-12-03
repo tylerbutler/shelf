@@ -36,9 +36,11 @@ to the full durability guarantees.
 ## Keep the owner alive
 
 The process that opens a table owns it. Other processes can read through
-the handle, but only the owner can write, save, reload, sync, or close.
+the handle. By default only the owner can write; Public access also allows
+cross-process writes. Save, reload, sync, and close always require the owner.
 For a long-running application, open the table in a supervised actor or
-server and send mutation requests to that owner.
+server. Use Protected with forwarded mutation requests, or
+[Public with WriteThrough coordination](/guides/write-modes/#public-writethrough-coordination).
 
 When the owner exits, ETS disappears and unsaved changes are lost.
 The next owner can reopen the DETS file and load its saved contents.

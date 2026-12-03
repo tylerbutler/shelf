@@ -3,7 +3,7 @@ title: Limitations
 description: Known limitations of shelf and its underlying storage engines.
 ---
 
-Most of shelf's limits come from ETS and DETS, the OTP storage engines it wraps. The rest come from the choices shelf makes to keep one table per file and one writer per table.
+Most of shelf's limits come from ETS and DETS, the OTP storage engines it wraps. Shelf also limits each file to one live table per VM.
 
 ## DETS File Size: 2 GB Maximum
 
@@ -59,12 +59,24 @@ Save replaces the file at the original path. Other hard links continue to name t
 
 ## Process Ownership
 
-ETS tables are owned by the process that calls `open()`. shelf creates ETS tables as `protected`, which determines what each process can do:
+ETS tables are owned by the process that calls `open()`. The access mode
+determines who can write:
 
 - **Reads** (`lookup`, `member`, `to_list`, `fold`, `size`) work from **any** process.
-- **Writes and lifecycle** (`insert`, `delete_*`, `update_counter`, `save`, `reload`, `sync`, `close`) are restricted to the **owner** process. Non-owner attempts return `Error(NotOwner)`.
+- **Writes** (`insert`, `insert_new`, `delete_*`, `update_counter`) require the owner by default (`Protected`). Configure `shelf.access_mode(shelf.Public)` with `open_config` to allow any process to write.
+- **Lifecycle** (`save`, `reload`, `sync`, `close`) always requires the owner. Non-owner attempts return `Error(NotOwner)`.
 
-If you need cross-process writes, wrap the table in a supervised actor/server that owns the table and forwards mutation requests.
+Public WriteThrough serializes complete mutations and owner lifecycle
+operations by default. Reads still use ETS directly and can see partial
+multi-key changes or reloads. Serialization does not make paired writes
+crash-atomic: a writer can exit between the DETS and ETS updates.
+
+Choose `shelf.write_through_concurrency(shelf.CallerManaged)` only when
+your application coordinates mutations and lifecycle calls itself.
+Uncoordinated calls can leave ETS and DETS with different contents.
+The setting has no effect on Protected or WriteBack tables.
+Public WriteBack keeps native ETS concurrency; stop writers before save,
+reload, or close. See [public WriteThrough coordination](/guides/write-modes/#public-writethrough-coordination).
 
 ### Crash Behavior
 

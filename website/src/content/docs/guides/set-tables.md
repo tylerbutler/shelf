@@ -90,7 +90,8 @@ let assert Ok(9) = set.update_counter(in: table, key: "page_views", increment: -
 
 :::note
 `update_counter` is unique to set tables and requires integer values.
-Other processes must send increment requests to the owner.
+Other processes must send increment requests to the owner unless the table
+is configured Public. See [WriteThrough coordination](/guides/write-modes/#public-writethrough-coordination).
 :::
 
 ## Save and close

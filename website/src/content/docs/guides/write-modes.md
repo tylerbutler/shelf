@@ -47,8 +47,8 @@ let assert Ok(Nil) = set.reload(table)
 
 ## WriteThrough
 
-In WriteThrough mode, each write goes to DETS first, then ETS. If the DETS
-write fails, shelf does not apply that change to ETS.
+In WriteThrough mode, writes go to DETS first, then ETS. Counters are the
+exception: they increment ETS first and roll back if the DETS write fails.
 
 ```gleam
 import gleam/dynamic/decode
@@ -67,6 +67,43 @@ let assert Ok(Nil) = set.insert(into: table, key: "acct:1", value: account)
 
 Use this mode when you want each change handed to DETS before the operation
 returns, without saving a full-table snapshot.
+
+### Public WriteThrough coordination
+
+Access mode is separate from write mode. Protected is the default and
+restricts writes to the owner. To allow other processes to write:
+
+```gleam
+let config =
+  shelf.config("shared", "shared.dets", base_directory: "/app/data")
+  |> shelf.access_mode(shelf.Public)
+  |> shelf.write_mode(shelf.WriteThrough)
+```
+
+Open it with `set.open_config`, `bag.open_config`, or
+`duplicate_bag.open_config`. Public WriteThrough uses `Serialized`
+coordination by default: a per-table lock covers each complete mutation,
+including `insert_new` checks and counter persistence or rollback. Owner
+save, reload, sync, and close use the same lock, but remain owner-only.
+Reads stay direct and can see partial multi-key changes or reloads.
+
+If your application already coordinates all mutations and lifecycle calls,
+you can skip this lock:
+
+```gleam
+let config =
+  config
+  |> shelf.write_through_concurrency(shelf.CallerManaged)
+```
+
+With CallerManaged, overlapping operations can update ETS and DETS in
+different orders. Native ETS atomicity does not protect the paired writes.
+The setting has no effect on Protected or WriteBack tables; Public WriteBack
+keeps direct ETS writes, and writers must stop before save, reload, or close.
+
+Neither option makes paired writes crash-atomic. If a writer exits between
+the DETS and ETS updates, stop writers and have the owner reload from DETS
+before resuming. Direct native ETS/DETS calls bypass Shelf's coordination.
 
 ### Flush DETS buffers and account for crash limits
 
@@ -99,5 +136,5 @@ that last case, choose another store.
 | On VM crash | Unsaved ETS changes are lost | Buffered DETS writes may be lost |
 | OS crash / power-loss guarantees | Not provided | Not provided |
 | When to persist | `save()` or successful close | Each write reaches DETS; `sync()` flushes its buffer |
-| `reload()` useful? | Yes — discards unsaved changes | Not typically — ETS and DETS are in sync |
+| `reload()` useful? | Yes — discards unsaved changes | Can restore ETS after an interrupted paired write |
 | Best for | Caches, sessions, high-throughput | Accounts, config, audit logs |

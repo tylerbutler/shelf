@@ -5,9 +5,10 @@
 /// duplicate key-value pairs are silently ignored.
 ///
 /// **Ownership**: The process that calls `open()` owns the table. Reads
-/// work from any process; writes and lifecycle ops (`insert`, `delete_*`,
-/// `save`, `reload`, `sync`, `close`) are owner-only and return
-/// `Error(NotOwner)` from other processes.
+/// work from any process. Writes are owner-only unless configured Public.
+/// Lifecycle operations (`save`, `reload`, `sync`, `close`) remain owner-only
+/// and return `Error(NotOwner)` from other processes. See `shelf.AccessMode`
+/// and `shelf.WriteThroughConcurrency`.
 ///
 /// ## Example
 ///
@@ -42,6 +43,7 @@ pub opaque type PersistentBag(k, v) {
     guardian: GuardianReference,
     write_mode: shelf.WriteMode,
     entry_decoder: Decoder(#(k, v)),
+    concurrency: shelf.WriteThroughConcurrency,
   )
 }
 
@@ -85,6 +87,7 @@ pub fn open_config(
     guardian: result.2,
     write_mode: result.3,
     entry_decoder: result.4,
+    concurrency: shelf.get_write_through_concurrency(config),
   ))
 }
 
@@ -120,6 +123,11 @@ pub fn open(
 /// operations on the handle return `Error(TableClosed)`.
 ///
 pub fn close(table: PersistentBag(k, v)) -> Result(Nil, ShelfError) {
+  use <- internal.with_lifecycle_access(
+    table.ets,
+    table.write_mode,
+    table.concurrency,
+  )
   internal.close(table.ets, table.dets, table.guardian)
 }
 
@@ -223,7 +231,14 @@ pub fn insert(
   key key: k,
   value value: v,
 ) -> Result(Nil, ShelfError) {
-  internal.generic_insert(table.ets, table.dets, table.write_mode, key, value)
+  internal.generic_insert(
+    table.ets,
+    table.dets,
+    table.write_mode,
+    table.concurrency,
+    key,
+    value,
+  )
 }
 
 /// Insert multiple key-value pairs.
@@ -232,7 +247,13 @@ pub fn insert_list(
   into table: PersistentBag(k, v),
   entries entries: List(#(k, v)),
 ) -> Result(Nil, ShelfError) {
-  internal.generic_insert_list(table.ets, table.dets, table.write_mode, entries)
+  internal.generic_insert_list(
+    table.ets,
+    table.dets,
+    table.write_mode,
+    table.concurrency,
+    entries,
+  )
 }
 
 // ── Delete ──────────────────────────────────────────────────────────────
@@ -243,7 +264,13 @@ pub fn delete_key(
   from table: PersistentBag(k, v),
   key key: k,
 ) -> Result(Nil, ShelfError) {
-  internal.generic_delete_key(table.ets, table.dets, table.write_mode, key)
+  internal.generic_delete_key(
+    table.ets,
+    table.dets,
+    table.write_mode,
+    table.concurrency,
+    key,
+  )
 }
 
 /// Delete a specific key-value pair.
@@ -260,6 +287,7 @@ pub fn delete_object(
     table.ets,
     table.dets,
     table.write_mode,
+    table.concurrency,
     key,
     value,
   )
@@ -271,7 +299,12 @@ pub fn delete_object(
 /// is removed. To release the table entirely, use `close`.
 ///
 pub fn delete_all(from table: PersistentBag(k, v)) -> Result(Nil, ShelfError) {
-  internal.generic_delete_all(table.ets, table.dets, table.write_mode)
+  internal.generic_delete_all(
+    table.ets,
+    table.dets,
+    table.write_mode,
+    table.concurrency,
+  )
 }
 
 // ── Persistence ─────────────────────────────────────────────────────────
@@ -288,6 +321,11 @@ pub fn delete_all(from table: PersistentBag(k, v)) -> Result(Nil, ShelfError) {
 /// for the full layer-by-layer breakdown of which crashes this protects against.
 ///
 pub fn save(table: PersistentBag(k, v)) -> Result(Nil, ShelfError) {
+  use <- internal.with_lifecycle_access(
+    table.ets,
+    table.write_mode,
+    table.concurrency,
+  )
   internal.save(table.ets, table.dets)
 }
 
@@ -300,10 +338,15 @@ pub fn save(table: PersistentBag(k, v)) -> Result(Nil, ShelfError) {
 /// This is not transactional: concurrent readers can see empty or partially
 /// reloaded contents.
 ///
-/// Only useful in WriteBack mode — in WriteThrough mode, ETS and
-/// DETS are always in sync.
+/// Normally used in WriteBack mode. In WriteThrough mode this can also
+/// restore ETS after an interrupted compound write.
 ///
 pub fn reload(table: PersistentBag(k, v)) -> Result(Nil, ShelfError) {
+  use <- internal.with_lifecycle_access(
+    table.ets,
+    table.write_mode,
+    table.concurrency,
+  )
   internal.generic_reload(table.ets, table.dets, table.entry_decoder)
 }
 
@@ -316,6 +359,11 @@ pub fn reload(table: PersistentBag(k, v)) -> Result(Nil, ShelfError) {
 /// for what `sync()` does and does not guarantee.
 ///
 pub fn sync(table: PersistentBag(k, v)) -> Result(Nil, ShelfError) {
+  use <- internal.with_lifecycle_access(
+    table.ets,
+    table.write_mode,
+    table.concurrency,
+  )
   internal.sync_dets(table.ets, table.dets)
 }
 
