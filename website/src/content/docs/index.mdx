@@ -58,9 +58,10 @@ Use **WriteBack**, the default, to save batches of changes. Unsaved changes
 are lost if the owner exits. Use **WriteThrough** to send each change to DETS
 before the write returns, without taking a full snapshot.
 
-DETS can buffer writes in memory. `sync()` flushes that buffer to the file;
-shelf does not provide `fsync(2)`-level guarantees against OS crashes or power
-loss. Read [write modes](/guides/write-modes/) before choosing a save schedule.
+DETS can buffer writes in memory. `sync()` flushes pending writes and
+synchronizes dirty file data, but Shelf does not guarantee full durability
+across OS crash or power loss. Read [write modes](/guides/write-modes/) before
+choosing a save schedule.
 
 ## Does shelf fit?
 

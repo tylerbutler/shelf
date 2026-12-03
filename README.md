@@ -246,14 +246,16 @@ Four calls move data between ETS and DETS:
 |----------|----------|
 | `save(table)` | Atomic snapshot ETS → DETS (writes to temp file, then renames for crash safety) |
 | `reload(table)` | Discard ETS, reload from DETS |
-| `sync(table)` | Flush DETS write buffer to OS |
+| `sync(table)` | Flush DETS writes and synchronize dirty file data |
 | `close(table)` | Save + close DETS + delete ETS |
 
 `save()` and `sync()` solve different problems. In WriteBack, `save()`
 copies ETS into a temporary DETS file and renames it over the database, so
 the file holds either the old snapshot or the new one. In WriteThrough, the
-changes are already in DETS, and `sync()` drains DETS's buffer into the open
-file.
+changes are already in DETS, and `sync()` flushes DETS writes and calls
+`file:sync/1` when saving a dirty disk-backed table. DETS can skip file
+synchronization for an already-saved table. Neither operation synchronizes
+directory entries after file creation or rename.
 
 Use `with_table` to make sure a table is always closed:
 
@@ -297,9 +299,10 @@ and leave any directory whose owner you cannot confirm.
 Each failure removes one more layer of protection. If the owner process
 exits, its ETS table goes with it: WriteBack loses unsaved changes, and
 WriteThrough changes stay in DETS. If the VM crashes, writes still in the
-DETS buffer can also be lost. If the OS crashes or the power fails, even a
-synced file can lose data, because DETS does not expose `fsync(2)`. If your
-application must survive that last case, choose another store. The
+DETS buffer can also be lost. `sync()` synchronizes dirty file data, but
+Shelf does not synchronize directory entries after file creation or rename.
+It does not guarantee full durability across OS crash or power loss.
+If your application needs that guarantee, choose another store. The
 [Durability story](https://shelf.tylerbutler.com/advanced/persistence-operations/#durability-story)
 gives the exact guarantee of each call.
 

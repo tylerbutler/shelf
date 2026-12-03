@@ -87,8 +87,8 @@ let assert Ok(Nil) = set.delete_all(from: t)
 
 `delete_object` behaves differently depending on the table type:
 
-- **Bag / Duplicate Bag**: removes a specific `#(key, value)` pair while
-  keeping other values for the same key.
+- **Bag / Duplicate Bag**: removes all occurrences of a specific
+  `#(key, value)` pair while keeping other values for the same key.
 - **Set**: acts as a *compare-and-delete* — only deletes if both the key
   and value match the stored entry. This is useful for optimistic
   concurrency.

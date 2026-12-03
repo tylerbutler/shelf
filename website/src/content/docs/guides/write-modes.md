@@ -115,24 +115,27 @@ before resuming. Direct native ETS/DETS calls bypass Shelf's coordination.
 ### Flush DETS buffers and account for crash limits
 
 After a WriteThrough write, the data has been handed to DETS but may still
-be in DETS's in-memory write buffer. Call `sync()` to drain that buffer
-into the on-disk DETS file:
+be in DETS's in-memory write buffer. Call `sync()` to flush pending writes
+and synchronize file data when DETS is dirty:
 
 ```gleam
 let assert Ok(Nil) = set.insert(into: table, key: "critical", value: value)
 let assert Ok(Nil) = set.sync(table)
 ```
 
-`sync()` does **not** call `fsync(2)` on the underlying file. For the full
-layer-by-layer breakdown of what `save()` and `sync()` actually guarantee,
-see the canonical [Durability story](/advanced/persistence-operations/#durability-story).
+For a dirty disk-backed table, `dets:sync/1` calls `file:sync/1`. DETS can
+skip this step for an already-saved table. Shelf does not synchronize
+directory entries after file creation or rename, so this is not a full
+power-loss guarantee. See the
+[Durability story](/advanced/persistence-operations/#durability-story).
 
 Each failure removes one more layer. If the owner exits, ETS goes with it,
 but the guardian closes DETS, so WriteThrough changes stay in the file. If
 the VM crashes, the guardian cannot run, and writes still in the DETS buffer
-can be lost. If the OS crashes or the power fails, even synced data can be
-lost, because shelf cannot call `fsync(2)`. If your application must survive
-that last case, choose another store.
+can be lost. File-data synchronization alone does not guarantee durability
+across OS crash or power loss: Shelf does not synchronize directory entries
+after file creation or rename. If your application needs full durability
+across those failures, choose another store.
 
 ## Comparison
 

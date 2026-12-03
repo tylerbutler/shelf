@@ -62,10 +62,11 @@ To minimise data loss across crashes:
   schedule it (timer, after every N writes, at clean shutdown).
 - In **WriteThrough** mode, successful writes have reached DETS. Counters
   update ETS first: a reader can see an increment that is later rolled
-  back if DETS fails. DETS can still buffer successful writes in memory;
-  call `sync()` to flush that buffer to the file. A VM crash can lose
-  buffered writes, and shelf does not provide `fsync(2)`-level guarantees
-  against OS crashes or power loss.
+  back if DETS fails. DETS can buffer writes; call `sync()` after critical
+  writes.
+  A VM crash can lose buffered writes, and Shelf does not guarantee full
+  durability across OS crash or power loss. There is no fixed delay
+  guarantee for writes to reach physical storage.
 
 See the [Durability story](/advanced/persistence-operations/#durability-story)
 for exactly which calls advance data past which layer.

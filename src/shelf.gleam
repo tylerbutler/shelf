@@ -128,6 +128,8 @@ pub type WriteMode {
   ///
   /// A successful write has reached DETS, which can still buffer it.
   /// Counters update ETS first and roll back if DETS fails.
+  /// Call `sync()` after critical writes; this mode alone does not
+  /// guarantee survival of a VM or OS crash. Reads still come from ETS.
   WriteThrough
 }
 
