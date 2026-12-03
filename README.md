@@ -272,6 +272,39 @@ error, and the unsaved changes are lost. A callback error takes precedence
 over a close error. When you need to keep the handle and retry a failed
 save, call `close()` yourself.
 
+Use `with_table_config` to select WriteThrough or return your application's
+error type:
+
+```gleam
+import gleam/result
+
+pub type AppError {
+  StorageError(shelf.ShelfError)
+}
+
+let config =
+  shelf.config("accounts", "accounts.dets", base_directory: "/app/data")
+  |> shelf.write_mode(shelf.WriteThrough)
+
+use table <- set.with_table_config(
+  config,
+  key: decode.string,
+  value: decode.int,
+  map_error: StorageError,
+)
+set.insert(table, "alice", 42) |> result.map_error(StorageError)
+```
+
+`map_error` handles open errors, close errors, and rescued callback panics.
+Map storage errors inside your callback with `result.map_error`. A callback
+error takes precedence over a close error. Both bag modules provide the same
+helper. To keep `ShelfError`, pass `map_error: fn(error) { error }`.
+
+The scope closes as soon as the callback returns. With Public WriteBack
+or Public WriteThrough using `CallerManaged`, stop new writes and wait for
+active writers before returning. With serialized Public WriteThrough, a
+write queued after the close returns `Error(TableClosed)`.
+
 ### File metadata
 
 Because `save()` replaces the file, it must carry the file's access controls
@@ -351,11 +384,34 @@ through one process, or use one application lock for both.
 The website covers the details at
 [Process Ownership](https://shelf.tylerbutler.com/advanced/limitations/#process-ownership).
 
+## Decoder contract
+
+Shelf stores native Gleam values, not JSON. For each key and value you
+insert, its decoder must return that same value from its stored
+representation without changes.
+Shelf uses decoder output when it loads data. A decoder that transforms
+values can change them on reload or reopening; a JSON decoder can reject
+the native values that shelf saved.
+
+For records, check the constructor tag and exact tuple size, not just the
+fields starting at index 1. Otherwise a legacy record with extra fields
+can pass decoding and lose those fields on close. See the
+[custom-record example](https://shelf.tylerbutler.com/advanced/schema-migration/#decoder-round-trips)
+and the runnable
+[`safe_resource` example](examples/src/shelf_examples/safe_resource.gleam).
+Shelf does not run decoders on writes or enforce the round-trip rule.
+Use a separate migration to change stored values.
+
 ## Error Handling
 
-All operations return `Result(value, ShelfError)` for storage failures.
+Table operations return `Result(value, ShelfError)` for storage failures.
+`with_table_config` maps scope failures to your application's error type.
 Exceptions raised by a `fold` callback propagate to the caller; they are not
 converted to `ShelfError`.
+
+On an open failure, shelf includes the table's `name` in `InvalidPath`,
+`FileError`, and `ErlangError` messages. It preserves the error variant and
+the original reason. Other error variants do not include the name.
 
 ```gleam
 case set.open(name: "cache", path: "data/cache.dets",

@@ -12,6 +12,52 @@ This page documents the canonical migration procedure. A runnable
 implementation is
 [`examples/src/shelf_examples/schema_migration.gleam`](https://github.com/tylerbutler/shelf/blob/main/examples/src/shelf_examples/schema_migration.gleam).
 
+## Decoder round trips
+
+Shelf stores native Gleam values. It does not encode them as JSON. For each
+key and value you insert, its decoder must return that same value from its
+stored representation without changes.
+
+Shelf uses the decoder's output on open and reload. A decoder that changes
+values can change them again on the next load. A decoder for JSON objects
+can reject the native records that shelf saved. Shelf does not run decoders
+on writes or enforce this rule at runtime.
+
+On the BEAM, a record is a tuple with its constructor tag at index 0.
+`decode.field` checks the requested field, not the size or tag of the tuple.
+This decoder also compares the whole stored value with the expected tuple.
+It rejects older records with a different tag or an extra field, so closing
+the table cannot silently save them as `User`:
+
+```gleam
+import gleam/dynamic
+import gleam/dynamic/decode
+import gleam/erlang/atom
+
+pub type User {
+  User(name: String, score: Int)
+}
+
+pub fn user_decoder() -> decode.Decoder(User) {
+  let tag = atom.to_dynamic(atom.create("user"))
+  use name <- decode.field(1, decode.string)
+  use score <- decode.field(2, decode.int)
+  use stored <- decode.then(decode.dynamic)
+  let user = User(name, score)
+  let tuple = dynamic.array([tag, dynamic.string(name), dynamic.int(score)])
+  case stored == tuple {
+    True -> decode.success(user)
+    False -> decode.failure(user, "User(name: String, score: Int)")
+  }
+}
+```
+
+For a type with multiple constructors, decode the tag and reconstruct the
+same constructor. Check each constructor. The
+[`safe_resource` example](https://github.com/tylerbutler/shelf/blob/main/examples/src/shelf_examples/safe_resource.gleam)
+checks a record through WriteThrough, reload, close, and reopen.
+Use the migration procedure below to change stored values.
+
 ## When to migrate vs. when to rebuild
 
 If the data is regenerable (a cache, a derived index), the simplest

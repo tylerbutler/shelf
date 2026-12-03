@@ -5,6 +5,7 @@ import gleam/order
 import gleam/string
 import shelf
 import shelf/bag
+import storage_safety_test
 import test_helper
 
 pub fn opens_and_closes_a_bag_table_test() -> Nil {
@@ -41,6 +42,26 @@ pub fn with_table_opens_and_auto_closes_test() -> Nil {
   }
   test_helper.cleanup(path)
   Nil
+}
+
+pub fn configured_scope_uses_write_through_and_closes_test() -> Nil {
+  use directory <- storage_safety_test.with_directory()
+  let config =
+    shelf.config("configured_scope", "table.dets", base_directory: directory)
+    |> shelf.write_mode(shelf.WriteThrough)
+  let assert Ok(closed) = {
+    use table <- bag.with_table_config(
+      config,
+      key: decode.string,
+      value: decode.string,
+      map_error: fn(error) { error },
+    )
+    let assert Ok(Nil) = bag.insert(table, "key", "hello")
+    let assert Ok(Nil) = bag.reload(table)
+    let assert Ok(["hello"]) = bag.lookup(table, "key")
+    Ok(table)
+  }
+  assert bag.size(closed) == Error(shelf.TableClosed)
 }
 
 pub fn stores_multiple_values_per_key_test() -> Nil {

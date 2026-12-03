@@ -117,3 +117,55 @@ pub fn counter_reports_original_badarg_cause_test() -> Nil {
   let assert Error(shelf.ErlangError(detail)) = counter_without_value(ets)
   assert string.contains(detail, "position")
 }
+
+// Call the export an already-compiled wrapper uses, not the current Gleam API.
+@external(erlang, "shelf@internal", "generic_with_table")
+fn released_scope(
+  open: fn() -> Result(table, ShelfError),
+  close: fn(table) -> Result(Nil, ShelfError),
+  cleanup: fn(table) -> Result(Nil, ShelfError),
+  fun: fn(table) -> Result(a, ShelfError),
+) -> Result(a, ShelfError)
+
+pub fn released_scope_abi_and_callback_semantics_test() -> Nil {
+  let open = fn() { Ok(42) }
+  let unexpected = fn(_) { panic as "unexpected scope callback" }
+  assert released_scope(
+      fn() { Error(shelf.NameConflict) },
+      unexpected,
+      unexpected,
+      unexpected,
+    )
+    == Error(shelf.NameConflict)
+  assert released_scope(open, fn(_) { Ok(Nil) }, unexpected, fn(table) {
+      Ok(table + 1)
+    })
+    == Ok(43)
+
+  let events = process.new_subject()
+  let close = fn(table) {
+    process.send(events, #("close", table))
+    Error(shelf.TableClosed)
+  }
+  let cleanup = fn(table) {
+    process.send(events, #("cleanup", table))
+    Error(shelf.NotOwner)
+  }
+  let run = fn(callback) {
+    let result =
+      released_scope(open, close, cleanup, fn(table) {
+        process.send(events, #("callback", table))
+        callback()
+      })
+    assert process.receive(events, 0) == Ok(#("callback", 42))
+    assert process.receive(events, 0) == Ok(#("close", 42))
+    assert process.receive(events, 0) == Ok(#("cleanup", 42))
+    assert process.receive(events, 0) == Error(Nil)
+    result
+  }
+  assert run(fn() { Ok(Nil) }) == Error(shelf.TableClosed)
+  assert run(fn() { Error(shelf.NotFound) }) == Error(shelf.NotFound)
+  let assert Error(shelf.ErlangError(detail)) =
+    run(fn() { panic as "old callback" })
+  assert string.contains(detail, "old callback")
+}

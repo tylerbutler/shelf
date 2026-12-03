@@ -8,6 +8,11 @@ shelf. Each entry starts from a symptom, explains its cause, and points to
 the fix. The [error reference](#error-reference) at the end lists every
 error variant.
 
+When an open fails with `InvalidPath`, `FileError`, or `ErlangError`, the
+message includes the table's `name` and the original reason. For example,
+`Table "accounts": File not found` identifies which table failed to open.
+Other error variants do not include the name.
+
 ## I'm getting `NameConflict` on `open()` — why?
 
 `Error(NameConflict)` is returned when you try to open a DETS file that is

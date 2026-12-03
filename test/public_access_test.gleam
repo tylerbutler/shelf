@@ -249,6 +249,81 @@ pub fn public_lifecycle_operations_remain_owner_only_test() -> Nil {
   test_helper.cleanup(directory <> "/table.dets")
 }
 
+pub fn configured_scopes_preserve_public_access_and_coordination_test() -> Nil {
+  use directory, config, mode <- configurations()
+  let assert Ok(closed_set) = {
+    use table <- set.with_table_config(
+      config,
+      decode.string,
+      decode.int,
+      map_error: fn(error) { error },
+    )
+    assert in_other_process(fn() { set.insert(table, "key", 1) }) == Ok(Nil)
+    assert in_other_process(fn() { set.close(table) }) == Error(shelf.NotOwner)
+    case mode {
+      shelf.WriteThrough -> {
+        let assert Ok(Nil) = case shelf.get_write_through_concurrency(config) {
+          shelf.Serialized ->
+            assert_waits(table, fn() { set.insert(table, "key", 2) })
+          shelf.CallerManaged -> set.insert(table, "key", 2)
+        }
+        assert set.reload(table) == Ok(Nil)
+        assert set.lookup(table, "key") == Ok(2)
+      }
+      shelf.WriteBack -> Nil
+    }
+    Ok(table)
+  }
+  assert set.size(closed_set) == Error(shelf.TableClosed)
+  test_helper.cleanup(directory <> "/table.dets")
+
+  let assert Ok(closed_bag) = {
+    use table <- bag.with_table_config(
+      config,
+      decode.string,
+      decode.int,
+      map_error: fn(error) { error },
+    )
+    assert in_other_process(fn() { bag.insert(table, "key", 1) }) == Ok(Nil)
+    assert in_other_process(fn() { bag.close(table) }) == Error(shelf.NotOwner)
+    case mode {
+      shelf.WriteThrough -> {
+        assert bag.reload(table) == Ok(Nil)
+      }
+      shelf.WriteBack -> Nil
+    }
+    assert bag.lookup(table, "key") == Ok([1])
+    Ok(table)
+  }
+  assert bag.size(closed_bag) == Error(shelf.TableClosed)
+  test_helper.cleanup(directory <> "/table.dets")
+
+  let assert Ok(closed_duplicate_bag) = {
+    use table <- duplicate_bag.with_table_config(
+      config,
+      decode.string,
+      decode.int,
+      map_error: fn(error) { error },
+    )
+    assert in_other_process(fn() {
+        duplicate_bag.insert_list(table, [#("key", 1), #("key", 1)])
+      })
+      == Ok(Nil)
+    assert in_other_process(fn() { duplicate_bag.close(table) })
+      == Error(shelf.NotOwner)
+    case mode {
+      shelf.WriteThrough -> {
+        assert duplicate_bag.reload(table) == Ok(Nil)
+      }
+      shelf.WriteBack -> Nil
+    }
+    assert duplicate_bag.lookup(table, "key") == Ok([1, 1])
+    Ok(table)
+  }
+  assert duplicate_bag.size(closed_duplicate_bag) == Error(shelf.TableClosed)
+  test_helper.cleanup(directory <> "/table.dets")
+}
+
 fn mutations() -> List(
   fn(set.PersistentSet(String, Int)) -> Result(Nil, shelf.ShelfError),
 ) {
@@ -460,4 +535,115 @@ pub fn serialized_reload_decoder_can_sync_but_cannot_modify_its_table_test() -> 
   assert in_other_process(fn() { set.insert(table, "key", 2) }) == Ok(Nil)
   let assert Ok(Nil) = set.close(table)
   Nil
+}
+
+@external(erlang, "public_access_test_ffi", "teardown_before_release")
+fn teardown_before_release(
+  table: set.PersistentSet(k, v),
+  start_close: fn() -> Nil,
+  start_writer: fn() -> process.Pid,
+) -> Bool
+
+@external(erlang, "public_access_test_ffi", "write_gate")
+fn write_gate(table: set.PersistentSet(k, v)) -> process.Pid
+
+@external(erlang, "filesystem_alias_test_ffi", "hardlink")
+fn hardlink(target: String, alias: String) -> Nil
+
+fn scoped_close_config(directory: String, filename: String) -> shelf.Config {
+  shelf.config("scoped close", filename, directory)
+  |> shelf.access_mode(shelf.Public)
+  |> shelf.write_mode(shelf.WriteThrough)
+  |> shelf.write_through_concurrency(shelf.Serialized)
+}
+
+// Keep a link to the writable DETS inode, but make the final snapshot's
+// metadata read fail with ENOENT. This does not depend on uid or chmod.
+fn hide_original(directory: String) -> Nil {
+  hardlink(directory <> "/original", directory <> "/saved")
+  let assert Ok(Nil) = test_helper.delete_file(directory <> "/original")
+  Nil
+}
+
+pub fn scoped_close_rejects_queued_writer_after_failed_save_test() -> Nil {
+  use directory <- storage_safety_test.with_directory()
+  let config = scoped_close_config(directory, "original")
+  let ready = process.new_subject()
+  let closed = process.new_subject()
+  let written = process.new_subject()
+  let _owner =
+    process.spawn(fn() {
+      let result = {
+        use table <- set.with_table_config(
+          config,
+          decode.string,
+          decode.int,
+          fn(e) { e },
+        )
+        let assert Ok(Nil) = set.insert(table, "key", 1)
+        hide_original(directory)
+        let finish = process.new_subject()
+        process.send(ready, #(table, finish))
+        let assert Ok(Nil) = process.receive(finish, 5000)
+        Ok(Nil)
+      }
+      process.send(closed, result)
+    })
+  let assert Ok(#(table, finish)) = process.receive(ready, 5000)
+  let held =
+    teardown_before_release(table, fn() { process.send(finish, Nil) }, fn() {
+      process.spawn(fn() { process.send(written, set.insert(table, "key", 2)) })
+    })
+  let assert Ok(Error(shelf.FileError(detail))) = process.receive(closed, 5000)
+  assert string.contains(detail, "enoent")
+  let assert Ok(writer_result) = process.receive(written, 5000)
+  let assert Ok(reopened) =
+    set.open_config(
+      scoped_close_config(directory, "saved"),
+      decode.string,
+      decode.int,
+    )
+  let persisted = set.lookup(reopened, "key")
+  let assert Ok(Nil) = set.close(reopened)
+  assert #(held, writer_result, persisted)
+    == #(True, Error(shelf.TableClosed), Ok(1))
+}
+
+pub fn explicit_close_remains_retryable_after_failed_save_test() -> Nil {
+  use directory <- storage_safety_test.with_directory()
+  let config = scoped_close_config(directory, "original")
+  let assert Ok(table) = set.open_config(config, decode.string, decode.int)
+  hide_original(directory)
+  let assert Error(shelf.FileError(detail)) = set.close(table)
+  assert string.contains(detail, "enoent")
+  assert in_other_process(fn() { set.insert(table, "after failure", 2) })
+    == Ok(Nil)
+  hardlink(directory <> "/saved", directory <> "/original")
+  let assert Ok(Nil) = set.close(table)
+  let assert Ok(reopened) = set.open_config(config, decode.string, decode.int)
+  assert set.lookup(reopened, "after failure") == Ok(2)
+  assert set.close(reopened) == Ok(Nil)
+}
+
+pub fn scoped_close_force_cleans_when_gate_is_already_down_test() -> Nil {
+  use directory <- storage_safety_test.with_directory()
+  let config = scoped_close_config(directory, "original")
+  let captured = process.new_subject()
+  let result = {
+    use table <- set.with_table_config(config, decode.string, decode.int, fn(e) {
+      e
+    })
+    let gate = write_gate(table)
+    let monitor = process.monitor(gate)
+    process.kill(gate)
+    test_helper.await_guardian(monitor, gate)
+    process.send(captured, table)
+    Ok(Nil)
+  }
+  let assert Error(shelf.ErlangError(detail)) = result
+  assert string.contains(detail, "write_gate_down")
+  let assert Ok(table) = process.receive(captured, 0)
+  assert set.size(table) == Error(shelf.TableClosed)
+  let assert Ok(reopened) = set.open_config(config, decode.string, decode.int)
+  assert set.close(reopened) == Ok(Nil)
 }

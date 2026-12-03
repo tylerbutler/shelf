@@ -1,8 +1,39 @@
 -module(public_access_test_ffi).
 -export([assert_waits/2, after_writer_exit/2, after_writer_exception/2,
-         counter_in_other_process/3, assert_gate_held/1, legacy_handle/2]).
+         counter_in_other_process/3, assert_gate_held/1, legacy_handle/2,
+         write_gate/1, teardown_before_release/3]).
 
 -define(TIMEOUT, 5000).
+
+write_gate({persistent_set, _, _, _, {serialized_write_through, Gate}, _}) -> Gate.
+
+%% Pause only this guardian at snapshot acquisition. Once a real writer is
+%% queued behind close, the owner's sends form a deterministic ordering probe
+%% even on a scheduler that never runs the writer during a premature unlock.
+teardown_before_release(Table = {persistent_set, Ets, _, Guardian, _, _},
+                        StartClose, StartWriter) ->
+    Gate = write_gate(Table),
+    Owner = ets:info(Ets, owner),
+    %% Trace messages and the trace itself die with this short-lived observer.
+    storage_safety_test_ffi:in_other_process(fun() ->
+        true = erlang:suspend_process(Guardian),
+        try
+            1 = erlang:trace(Owner, true, [send]),
+            StartClose(),
+            receive {trace, Owner, send, {acquire_snapshot, Owner, _}, Guardian} -> ok
+            after ?TIMEOUT -> error(no_final_save)
+            end,
+            coordinator_test_ffi:await_queued(Gate, Owner),
+            coordinator_test_ffi:await_queued(Gate, StartWriter())
+        after
+            true = erlang:resume_process(Guardian)
+        end,
+        receive
+            {trace, Owner, send, {release_reservation, Owner, _}, Guardian} -> true;
+            {trace, Owner, send, {'$gen_cast', {release, Owner, _}}, Gate} -> false
+        after ?TIMEOUT -> error(no_teardown)
+        end
+    end).
 
 legacy_handle({Tag, Ets, Dets, Guardian, _, Decoder}, OldMode)
         when (Tag =:= persistent_set orelse Tag =:= persistent_bag orelse
