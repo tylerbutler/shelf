@@ -38,7 +38,7 @@ symlink(Target, Path) ->
 
 %% Keep the exact public typed handle. Only replace its underlying native
 %% DETS access mode, so Gleam exercises returned errors and counter rollback.
-with_read_only({persistent_set, _, Dets, _, _, _, _}, Fun) ->
+with_read_only({persistent_set, _, Dets, _, _, _}, Fun) ->
     Path = dets:info(Dets, filename),
     ok = dets:close(Dets),
     {ok, Dets} = dets:open_file(Dets, [{file, Path}, {access, read}]),
@@ -99,7 +99,7 @@ with_delayed_guardian(Open, Replace, Verify) ->
         receive {Tag, stop} -> ok end
     end),
     receive
-        {Tag, {persistent_set, _, Dets, Guardian, _, _, _}} ->
+        {Tag, {persistent_set, _, Dets, Guardian, _, _}} ->
             Server = dets:info(Dets, owner),
             ServerMonitor = monitor(process, Server),
             GuardianMonitor = monitor(process, Guardian),
@@ -184,7 +184,7 @@ paused_save(Open, Save, Finish, Verify) ->
         receive {Tag, stop} -> ok end
     end),
     receive
-        {Tag, {persistent_set, _, Dets, Guardian, _, _, _}} ->
+        {Tag, {persistent_set, _, Dets, Guardian, _, _}} ->
             GuardianMonitor = monitor(process, Guardian),
             Server = dets:info(Dets, owner),
             ServerMonitor = monitor(process, Server),
