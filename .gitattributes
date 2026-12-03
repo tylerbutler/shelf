@@ -6,3 +6,5 @@ apm.yml linguist-vendored
 apm.lock.yaml linguist-vendored
 
 website/** linguist-documentation
+
+.github/workflows/*.lock.yml linguist-generated=true
