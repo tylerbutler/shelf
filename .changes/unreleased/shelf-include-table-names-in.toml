@@ -1,3 +1,11 @@
 package = "shelf"
 kind = "Fixed"
-body = "Include table names in open error messages"
+body = '''
+Open error messages identify the table that failed.
+
+When opening a table returns `InvalidPath`, `FileError`, or `ErlangError`,
+the message includes the configured table name and the original reason.
+This helps identify the failed table when an application opens several
+tables. Error variants and reasons are preserved; other error variants
+remain unchanged.
+'''
