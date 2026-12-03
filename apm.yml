@@ -14,4 +14,5 @@ scripts: {}
 devDependencies:
   apm:
     - tylerbutler/apm-base
+    - tylerbutler/agent-marketplace/plugins/fp
     - tylerbutler/agent-marketplace/plugins/gleam

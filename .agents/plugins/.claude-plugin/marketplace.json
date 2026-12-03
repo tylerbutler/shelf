@@ -1,0 +1,16 @@
+{
+  "name": "apm-p-f50e08ea",
+  "owner": {
+    "name": "APM"
+  },
+  "plugins": [
+    {
+      "name": "fp",
+      "source": "./fp"
+    },
+    {
+      "name": "gleam",
+      "source": "./gleam"
+    }
+  ]
+}
