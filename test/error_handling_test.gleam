@@ -241,7 +241,13 @@ fn assert_configured_scope_close_failure(
       shelf.config("configured_close", path, base_directory: "/tmp"),
       key: decode.string,
       value: decode.string,
-      map_error: StorageError,
+      map_error: fn(error) {
+        let assert Ok(#(table, guardian, monitor)) =
+          process.receive(captured, within: 1000)
+        let assert Error(shelf.TableClosed) = set.size(table)
+        process.send(captured, #(table, guardian, monitor))
+        StorageError(error)
+      },
       fun: fn(table) {
         let assert Ok(Nil) = set.insert(table, "key", "unsaved")
         let guardian = guardian_test.extract_guardian_set(table)
@@ -378,7 +384,11 @@ fn assert_failed_final_close(
   assert string.contains(detail, "eacces")
   case callback_result {
     Ok(Nil) -> {
-      assert result == save_result
+      // Each save now acquires a different private snapshot location, so
+      // its failure detail includes a different attempted path.
+      let assert Error(shelf.ErlangError(close_detail)) = result
+      assert string.contains(close_detail, "eacces")
+      assert string.contains(close_detail, directory)
     }
     Error(error) -> {
       assert result == Error(error)

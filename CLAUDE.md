@@ -14,6 +14,13 @@ gleam format src test examples/src    # Format code
 gleam docs build         # Generate documentation
 ```
 
+Use `just build` or `just build-strict` to compile and generate the Shelf
+SBOM with the pinned standalone licence_audit tool. `just sbom` writes
+`priv/shelf.cdx.json`; `just test-sbom` verifies reproducibility, lockfile
+coverage, and Hex archive bytes with Python 3.11 or newer. CI calls the
+tools directly. Release generation and attachment use the approved merge
+SHA; SBOM checks and upload must succeed before release completion.
+
 ## Changelogs and Releases
 
 Keep Just as the task interface. Trellis manages changelogs, version bumps,
@@ -26,7 +33,9 @@ the `[tools.trellis]` tables in `gleam.toml` hold the release configuration.
 - Run `trellis doctor` to check release configuration and fragments.
 - Keep released sections in `.changes/shelf/`; do not edit `CHANGELOG.md`.
 - `just changelog` applies the version bump and consumes fragments.
-- Release PRs use `release/next`; tags keep the `v<version>` format.
+- Release PRs use `release/pending`; tags keep the `v<version>` format.
+- The pinned release coordinator publishes to Hex before creating tags and
+  GitHub Releases. Retry failed releases at the original merge revision.
 - Do not release `shelf_examples`.
 
 ## Project Structure
@@ -90,7 +99,7 @@ The `shelf_ffi.erl` module wraps raw `ets:*` and `dets:*` calls with error trans
 - **Opaque table handles**: `PersistentSet(k, v)`, `PersistentBag(k, v)`, `PersistentDuplicateBag(k, v)` enforce type safety
 - **No ordered set**: DETS doesn't support `ordered_set`
 - **ETS table name**: Always `shelf_ets` (unnamed tables via `ets:new/2`); user-provided name is a diagnostic label only
-- **DETS table name**: Mapped through a bounded atom registry (`path_to_dets_name`) to avoid unbounded atom creation
+- **DETS table name**: A unique per-lifetime Erlang term; canonical paths have exclusive reservations retained across save close/reopen. No atoms are allocated from paths.
 
 ## Dependencies
 

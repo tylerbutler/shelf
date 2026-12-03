@@ -6,17 +6,21 @@ import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode.{type Decoder}
 import gleam/result
 import gleam/string
-import shelf.{type Config, type ShelfError, type WriteMode}
+import shelf.{
+  type AccessMode, type Config, type ShelfError, type WriteMode,
+  type WriteThroughConcurrency,
+}
 
 /// Raw ETS table reference (Erlang tid).
 @internal
 pub type EtsReference
 
-/// Raw DETS table reference (Erlang atom).
+/// Raw DETS table reference (a unique Erlang term for this lifetime).
 @internal
 pub type DetsReference
 
-/// Guardian process PID — monitors the owner and cleans up DETS on crash.
+/// Guardian PID — waits for native DETS cleanup on owner exit, then releases
+/// this lifetime's path reservation.
 @internal
 pub type GuardianReference
 
@@ -88,7 +92,12 @@ pub fn generic_open(
   let write_mode = shelf.get_write_mode(config)
   let opened = {
     use resolved_path <- result.try(shelf.validate_path(path, base_directory))
-    use references <- result.try(open_no_load(name, resolved_path, table_type))
+    use references <- result.try(ffi_open_no_load(
+      name,
+      resolved_path,
+      table_type,
+      shelf.get_access_mode(config),
+    ))
     let ets = references.0
     let dets = references.1
     let guardian = references.2
@@ -126,12 +135,14 @@ pub fn generic_insert(
   ets: EtsReference,
   dets: DetsReference,
   write_mode: WriteMode,
+  concurrency: WriteThroughConcurrency,
   key: k,
   value: v,
 ) -> Result(Nil, ShelfError) {
+  use <- with_write_access(ets, write_mode, concurrency)
   case write_mode {
     shelf.WriteThrough -> {
-      use _ <- result.try(dets_insert(dets, #(key, value)))
+      use _ <- result.try(dets_insert(ets, dets, #(key, value)))
       insert(ets, dets, #(key, value))
     }
     shelf.WriteBack -> insert(ets, dets, #(key, value))
@@ -144,11 +155,13 @@ pub fn generic_insert_list(
   ets: EtsReference,
   dets: DetsReference,
   write_mode: WriteMode,
+  concurrency: WriteThroughConcurrency,
   entries: List(#(k, v)),
 ) -> Result(Nil, ShelfError) {
+  use <- with_write_access(ets, write_mode, concurrency)
   case write_mode {
     shelf.WriteThrough -> {
-      use _ <- result.try(dets_insert_list(dets, entries))
+      use _ <- result.try(dets_insert_list(ets, dets, entries))
       insert_list(ets, dets, entries)
     }
     shelf.WriteBack -> insert_list(ets, dets, entries)
@@ -161,11 +174,13 @@ pub fn generic_delete_key(
   ets: EtsReference,
   dets: DetsReference,
   write_mode: WriteMode,
+  concurrency: WriteThroughConcurrency,
   key: k,
 ) -> Result(Nil, ShelfError) {
+  use <- with_write_access(ets, write_mode, concurrency)
   case write_mode {
     shelf.WriteThrough -> {
-      use _ <- result.try(dets_delete_key(dets, key))
+      use _ <- result.try(dets_delete_key(ets, dets, key))
       delete_key(ets, key)
     }
     shelf.WriteBack -> delete_key(ets, key)
@@ -178,12 +193,14 @@ pub fn generic_delete_object(
   ets: EtsReference,
   dets: DetsReference,
   write_mode: WriteMode,
+  concurrency: WriteThroughConcurrency,
   key: k,
   value: v,
 ) -> Result(Nil, ShelfError) {
+  use <- with_write_access(ets, write_mode, concurrency)
   case write_mode {
     shelf.WriteThrough -> {
-      use _ <- result.try(dets_delete_object(dets, key, value))
+      use _ <- result.try(dets_delete_object(ets, dets, key, value))
       delete_object(ets, key, value)
     }
     shelf.WriteBack -> delete_object(ets, key, value)
@@ -196,18 +213,21 @@ pub fn generic_delete_all(
   ets: EtsReference,
   dets: DetsReference,
   write_mode: WriteMode,
+  concurrency: WriteThroughConcurrency,
 ) -> Result(Nil, ShelfError) {
+  use <- with_write_access(ets, write_mode, concurrency)
   case write_mode {
     shelf.WriteThrough -> {
-      use _ <- result.try(dets_delete_all(dets))
+      use _ <- result.try(dets_delete_all(ets, dets))
       delete_all(ets)
     }
     shelf.WriteBack -> delete_all(ets)
   }
 }
 
-/// Generic reload: load DETS into a scratch table first, swap on success.
-/// On failure the live ETS table is untouched.
+/// Generic reload: validate DETS in scratch, then clear and fill live ETS.
+/// Validation failure leaves live ETS untouched. Concurrent readers can see
+/// empty or partially reloaded contents during the transfer.
 @internal
 pub fn generic_reload(
   ets: EtsReference,
@@ -290,6 +310,32 @@ pub fn open_no_load(
   table_type: TableKind,
 ) -> Result(#(EtsReference, DetsReference, GuardianReference), ShelfError)
 
+@external(erlang, "shelf_ffi", "open_no_load")
+fn ffi_open_no_load(
+  name: String,
+  path: String,
+  table_type: TableKind,
+  access_mode: AccessMode,
+) -> Result(#(EtsReference, DetsReference, GuardianReference), ShelfError)
+
+@external(erlang, "shelf_ffi", "with_write_access")
+@internal
+pub fn with_write_access(
+  ets: EtsReference,
+  write_mode: WriteMode,
+  concurrency: WriteThroughConcurrency,
+  fun: fn() -> Result(a, ShelfError),
+) -> Result(a, ShelfError)
+
+@external(erlang, "shelf_ffi", "with_lifecycle_access")
+@internal
+pub fn with_lifecycle_access(
+  ets: EtsReference,
+  write_mode: WriteMode,
+  concurrency: WriteThroughConcurrency,
+  fun: fn() -> Result(a, ShelfError),
+) -> Result(a, ShelfError)
+
 @external(erlang, "shelf_ffi", "cleanup")
 @internal
 pub fn cleanup(
@@ -371,9 +417,14 @@ pub fn sync_dets(
 
 // ── Targeted DETS operations (for WriteThrough mode) ────────────────────
 
+@external(erlang, "shelf_ffi", "validate_owner")
+@internal
+pub fn validate_owner(ets: EtsReference) -> Result(Nil, ShelfError)
+
 @external(erlang, "shelf_ffi", "dets_insert")
 @internal
 pub fn dets_insert(
+  ets: EtsReference,
   dets: DetsReference,
   object: #(k, v),
 ) -> Result(Nil, ShelfError)
@@ -381,17 +432,23 @@ pub fn dets_insert(
 @external(erlang, "shelf_ffi", "dets_insert_list")
 @internal
 pub fn dets_insert_list(
+  ets: EtsReference,
   dets: DetsReference,
   objects: List(#(k, v)),
 ) -> Result(Nil, ShelfError)
 
 @external(erlang, "shelf_ffi", "dets_delete_key")
 @internal
-pub fn dets_delete_key(dets: DetsReference, key: k) -> Result(Nil, ShelfError)
+pub fn dets_delete_key(
+  ets: EtsReference,
+  dets: DetsReference,
+  key: k,
+) -> Result(Nil, ShelfError)
 
 @external(erlang, "shelf_ffi", "dets_delete_object")
 @internal
 pub fn dets_delete_object(
+  ets: EtsReference,
   dets: DetsReference,
   key: k,
   value: v,
@@ -399,4 +456,7 @@ pub fn dets_delete_object(
 
 @external(erlang, "shelf_ffi", "dets_delete_all")
 @internal
-pub fn dets_delete_all(dets: DetsReference) -> Result(Nil, ShelfError)
+pub fn dets_delete_all(
+  ets: EtsReference,
+  dets: DetsReference,
+) -> Result(Nil, ShelfError)

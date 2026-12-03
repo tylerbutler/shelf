@@ -1,40 +1,80 @@
-name: Trellis Release
+name: Release
 
 on:
   push:
     branches: [main]
+  pull_request:
+    types: [closed]
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      pre:
+        description: "Candidate label (rc), none for stable promotion, or empty for stable defaults"
+        type: string
+        default: ""
+      set:
+        description: "Exact package=version targets, one per line (for example shelf=1.1.1)"
+        type: string
+        default: ""
+      bump:
+        description: "Bump overrides, one per line (for example shelf=patch)"
+        type: string
+        default: ""
 
 permissions:
-  contents: read
-
-concurrency:
-  group: trellis-release
-  cancel-in-progress: false
+  contents: write
+  pull-requests: read
+  statuses: write
 
 jobs:
-  release:
+  tool-versions:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      trellis: ${{ steps.versions.outputs.trellis }}
+      licence_audit: ${{ steps.versions.outputs.licence_audit }}
+      gleam: ${{ steps.versions.outputs.gleam }}
+      erlang: ${{ steps.versions.outputs.erlang }}
     steps:
-      - name: Generate app token
-        id: app-token
-        uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf # ratchet:actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.RELEASE_APP_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6
         with:
-          token: ${{ steps.app-token.outputs.token }}
-          ref: main
-          fetch-depth: 0
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
 
-      - name: Install trellis
-        uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # ratchet:jdx/mise-action@v3
-        with:
-          install_args: github:tylerbutler/trellis
+      - name: Read mise tool versions
+        id: versions
+        run: |
+          python3 - <<'PY'
+          import os
+          import tomllib
 
-      - name: Create or update release PR
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: trellis release pr --branch release/next
+          with open(".mise.toml", "rb") as config:
+              tools = tomllib.load(config)["tools"]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              for name in ("trellis", "licence_audit", "gleam", "erlang"):
+                  key = f"github:tylerbutler/{name}" if name in ("trellis", "licence_audit") else name
+                  version = tools[key]
+                  if isinstance(version, dict):
+                      version = version["version"]
+                  output.write(f"{name}={version}\n")
+          PY
+
+  release:
+    needs: tool-versions
+    uses: tylerbutler/actions/.github/workflows/trellis-release.yml@d7e1e50c375c5eb1a912a0849052ce8473881ecc # ratchet:tylerbutler/actions/.github/workflows/trellis-release.yml@main
+    with:
+      trellis_version: ${{ needs.tool-versions.outputs.trellis }}
+      release_mode: hex
+      sbom_package: shelf
+      licence_audit_version: ${{ needs.tool-versions.outputs.licence_audit }}
+      base: main
+      release_branch: release/pending
+      gleam_version: ${{ needs.tool-versions.outputs.gleam }}
+      erlang_version: ${{ needs.tool-versions.outputs.erlang }}
+      pre: ${{ inputs.pre || '' }}
+      set: ${{ inputs.set || '' }}
+      bump: ${{ inputs.bump || '' }}
+    secrets:
+      app_id: ${{ secrets.RELEASE_APP_ID }}
+      app_private_key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      hex_api_key: ${{ secrets.HEXPM_API_KEY }}

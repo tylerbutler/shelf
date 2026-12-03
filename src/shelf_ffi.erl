@@ -1,6 +1,8 @@
 -module(shelf_ffi).
+-include_lib("kernel/include/file.hrl").
 -export([
-    open_no_load/3,
+    open_no_load/3, open_no_load/4,
+    with_write_access/4, with_lifecycle_access/4,
     close/3, cleanup/3,
     insert/3, insert_list/3, insert_new/3,
     lookup_set/2, lookup_bag/2, member/2,
@@ -9,25 +11,25 @@
     save/2, sync_dets/1, sync_dets/2,
     update_counter/3,
     dets_fold_into_ets_strict/3,
-    dets_insert/2, dets_insert_list/2,
-    dets_delete_key/2, dets_delete_object/3, dets_delete_all/1,
+    validate_owner/1, validate_write_access/1,
+    dets_insert/3, dets_insert_list/3,
+    dets_delete_key/3, dets_delete_object/4, dets_delete_all/2,
     reload_atomic/3,
-    validate_path/2,
+    validate_path/2, cleanup_snapshot/2,
     normalize_path/1
 ]).
 
-%% ── DETS atom registry ──────────────────────────────────────────────────
-%% DETS requires atom names. To avoid unbounded atom creation from
-%% user-provided paths, we maintain a registry ETS table that maps
-%% path binaries to deterministic atoms from a bounded pool.
+%% ── DETS path reservations ──────────────────────────────────────────────
+%% Each canonical path AND native file identity has a lifetime reservation.
+%% Paths are never case-folded or Unicode-normalized. Native DETS
+%% accepts arbitrary terms as names: the reference prevents stale cleanup
+%% from affecting a replacement, without allocating atoms from paths.
 %%
 %% The registry ETS table is owned by a dedicated long-lived process
 %% (shelf_dets_registry_owner) so it survives the death of any individual
 %% caller process.
 
 -define(REGISTRY, shelf_dets_registry).
--define(POOL_SIZE, 65536).
--define(MAX_COLLISION_ATTEMPTS, 100).
 
 ensure_registry() ->
     case ets:whereis(?REGISTRY) of
@@ -82,106 +84,540 @@ wait_for_registry(N) ->
             ok
     end.
 
-%% Map a path binary to a bounded atom. Uses erlang:phash2 to hash
-%% the path into a fixed pool of atoms (shelf_dets_0 .. shelf_dets_N).
-%% Collisions are capped at MAX_COLLISION_ATTEMPTS to keep atom creation bounded.
-path_to_dets_name(Path) ->
-    ensure_registry(),
-    case ets:lookup(?REGISTRY, Path) of
-        [{Path, Name}] ->
-            Name;
-        [] ->
-            Hash = erlang:phash2(Path, ?POOL_SIZE),
-            Name = find_available_name(Path, Hash, 0),
-            %% Use insert_new to handle races — if another process
-            %% registered this path first, use their name.
-            case ets:insert_new(?REGISTRY, {Path, Name}) of
-                true -> Name;
-                false ->
-                    case ets:lookup(?REGISTRY, Path) of
-                        [{Path, ExistingName}] -> ExistingName;
-                        [] -> path_to_dets_name(Path)
-                    end
+reserve_path(Path, Name) ->
+    case ets:insert_new(?REGISTRY, {Path, Name}) of
+        true -> ok;
+        false ->
+            case ets:lookup(?REGISTRY, Path) of
+                [{Path, Name}] -> ok;
+                [{Path, {shelf_dets, Owner, _, _} = Previous}] ->
+                    %% Native DETS closes asynchronously on owner death.
+                    %% Do not reclaim while its file server can still write.
+                    case not is_process_alive(Owner) of
+                        true ->
+                            release_dead_reservation(Path, Previous),
+                            reserve_path(Path, Name);
+                        false ->
+                            case reclaim_closed_identity(Path, Previous) of
+                                true -> reserve_path(Path, Name);
+                                false -> {error, name_conflict}
+                            end
+                    end;
+                [] -> reserve_path(Path, Name)
             end
     end.
 
-find_available_name(_Path, _Hash, Attempt) when Attempt >= ?MAX_COLLISION_ATTEMPTS ->
-    error(atom_pool_exhausted);
-find_available_name(Path, Hash, Attempt) ->
-    Candidate = list_to_atom("shelf_dets_" ++ integer_to_list(Hash) ++ "_" ++ integer_to_list(Attempt)),
-    %% Check if this atom is already used by a different path
-    case ets:match_object(?REGISTRY, {'_', Candidate}) of
-        [] -> Candidate;
-        [{Path, Candidate}] -> Candidate;  %% Same path, reuse
-        _ -> find_available_name(Path, Hash, Attempt + 1)  %% Collision, try next
+%% An externally closed/deleted native file can leave a live ETS owner and
+%% a recycled inode. Reclaim only that retired identity, never its path key.
+%% A snapshot marker protects the legitimate native close/reopen gap and
+%% private replacement inode, which is not yet at the canonical pathname.
+reclaim_closed_identity({file_identity, _, _, _} = Key, Name) ->
+    case closed_identity_is_retired(Key, Name) of
+        true ->
+            await_dead_dets_close(Name),
+            case closed_identity_is_retired(Key, Name) of
+                true ->
+                    ets:delete_object(?REGISTRY, {Key, Name}),
+                    true;
+                false -> false
+            end;
+        false -> false
+    end;
+reclaim_closed_identity(_Path, _Name) -> false.
+
+closed_identity_is_retired(Key, Name) ->
+    not ets:member(?REGISTRY, {snapshot_active, Name}) andalso
+    dets:info(Name) =:= undefined andalso
+    case [Path || {Path, _} <- ets:match_object(?REGISTRY, {'_', Name}),
+                  is_binary(Path)] of
+        [Path] ->
+            case file:read_file_info(Path) of
+                {error, enoent} -> true;
+                {ok, #file_info{type = regular, major_device = Major,
+                               minor_device = Minor, inode = Inode}}
+                        when is_integer(Major), Major >= 0,
+                             is_integer(Minor), Minor >= 0,
+                             is_integer(Inode), Inode > 0 ->
+                    Key =/= {file_identity, Major, Minor, Inode};
+                _ -> false
+            end;
+        _ -> false
     end.
 
-%% Remove a path from the registry (called on close).
-unregister_dets_name(Path) ->
+%% Delete only the matching lifetime's reservation. Explicit close/cleanup
+%% first validate the original ETS handle; owner-death cleanup waits for
+%% native DETS close. The unique name identifies the entire lifetime, even
+%% after failed reopen loses DETS' filename. Delete exact objects only:
+%% delayed guardian cleanup must never erase a replacement lifetime.
+unregister_dets_name(_Path, Dets) ->
     ensure_registry(),
-    ets:delete(?REGISTRY, Path),
+    lists:foreach(fun(Object) -> ets:delete_object(?REGISTRY, Object) end,
+        ets:match_object(?REGISTRY, {'_', Dets})),
     ok.
 
-%% Only called after checking the original ETS handle's lifetime/ownership.
-%% A failed save can close DETS and fail to reopen it, losing its filename
-%% while its name remains reserved in the registry. Recover only a unique
-%% mapping: a name-wide match_delete could erase another path's reservation.
-unregister_dets_name(undefined, Dets) ->
-    ensure_registry(),
-    case ets:match_object(?REGISTRY, {'_', Dets}) of
-        [{Path, Dets}] -> unregister_dets_name(Path, Dets);
-        [] -> ok;
-        [_, _ | _] -> ok  %% Ambiguous mapping: do not remove other paths.
-    end;
-unregister_dets_name(Path, Dets) ->
-    ensure_registry(),
-    %% Do not erase a replacement mapping with a different DETS name.
-    ets:delete_object(?REGISTRY, {Path, Dets}),
+%% Opening can repair via rename, changing the inode. Serialize initial
+%% acquisition/native open/post-open publication on this node using OTP's
+%% monitored lock, owned by the guardian rather than the calling owner.
+%% No decoding runs under the lock. Save uses its already-reserved inodes.
+lock_open() ->
+    true = global:set_lock({shelf_native_open, self()}, [node()]),
     ok.
+
+unlock_open() ->
+    global:del_lock({shelf_native_open, self()}, [node()]),
+    ok.
+
+%% DETS initializes missing files, but rejects pre-created zero-byte files.
+%% While absent, the guardian's opening lock excludes all other Shelf opens.
+%% The owner creates the final file through DETS; finish_open must reserve its
+%% identity before unlocking or decoding. Existing files are reserved first.
+%% Directories are trusted: this is not protection against external replacement.
+reserve_file(Path, Name) ->
+    case file:read_file_info(Path) of
+        {error, enoent} -> {ok, absent};
+        Info -> reserve_file_info(Path, Name, Info)
+    end.
+
+reserve_existing_file(Path, Name) ->
+    reserve_file_info(Path, Name, file:read_file_info(Path)).
+
+reserve_file_info(_Path, Name,
+        {ok, #file_info{type = regular, major_device = Major,
+                       minor_device = Minor, inode = Inode}})
+        when is_integer(Major), Major >= 0, is_integer(Minor), Minor >= 0,
+             is_integer(Inode), Inode > 0 ->
+    Key = {file_identity, Major, Minor, Inode},
+    case reserve_path(Key, Name) of
+        ok -> {ok, Key};
+        {error, _} = Error -> Error
+    end;
+reserve_file_info(Path, _Name, {ok, Info}) ->
+    identity_error(Path, {unsupported_identity, Info#file_info.type,
+        Info#file_info.major_device, Info#file_info.minor_device,
+        Info#file_info.inode});
+reserve_file_info(Path, _Name, {error, Reason}) ->
+    identity_error(Path, {stat, Reason}).
+
+identity_error(Path, Reason) ->
+    {error, {file_error, unicode:characters_to_binary(
+        io_lib:format("Cannot reserve native file identity for ~ts: ~p",
+                      [Path, Reason]))}}.
+
+%% Confirmed native open/reopen: retain only the current inode. Repair can
+%% replace an inode just as save does; its old hardlinks are now distinct.
+retain_current_identity(Path, Name) ->
+    case reserve_existing_file(Path, Name) of
+        {ok, Current} ->
+            lists:foreach(fun
+                ({{file_identity, _, _, _} = Key, _} = Object)
+                        when Key =/= Current ->
+                    ets:delete_object(?REGISTRY, Object);
+                (_) -> ok
+            end, ets:match_object(?REGISTRY, {'_', Name})),
+            ok;
+        {error, _} = Error -> Error
+    end.
 
 %% ── Open (no load) ──────────────────────────────────────────────────────
 %% Creates an ETS table + opens a DETS file but does NOT load DETS into ETS.
 %% Used by the validated loading path where Gleam decodes entries before insertion.
 
-open_no_load(_Name, Path, Type) ->
-    DetsName = path_to_dets_name(Path),
-    try
-        {ok, Dets} = dets:open_file(DetsName, [
-            {file, binary_to_list(Path)},
-            {type, Type},
-            {repair, true}
-        ]),
-        try
-            Ets = ets:new(shelf_ets, [Type, protected, {keypos, 1}, {read_concurrency, true}]),
-            %% Spawn a guardian to close DETS if the owning process dies.
-            %% Safe to call erlang:monitor inside the spawned process: if
-            %% OwnerPid is already dead when monitor/2 runs, it delivers
-            %% an immediate 'DOWN' rather than silently dropping it.
-            OwnerPid = self(),
-            Guardian = spawn(fun() ->
-                erlang:monitor(process, OwnerPid),
-                receive
-                    {'DOWN', _, process, OwnerPid, _} ->
-                        _ = dets:close(Dets),
-                        unregister_dets_name(Path);
-                    stop ->
-                        ok
-                end
-            end),
-            {ok, {Ets, Dets, Guardian}}
-        catch
-            _:badarg ->
-                _ = dets:close(Dets),
-                unregister_dets_name(Path),
-                {error, {erlang_error, <<"Failed to create table">>}}
+open_no_load(Name, Path, Type) ->
+    open_no_load(Name, Path, Type, protected).
+
+open_no_load(_Name, Path, Type, AccessMode)
+        when AccessMode =:= protected; AccessMode =:= public ->
+    ensure_registry(),
+    Owner = self(),
+    Lifetime = make_ref(),
+    %% Reserve inside the guardian, after monitoring the owner. There is
+    %% then no owner-death gap between reservation and guardian creation.
+    {Guardian, Monitor} = spawn_monitor(fun() ->
+        Name = {shelf_dets, Owner, Lifetime, self()},
+        OwnerMonitor = monitor(process, Owner),
+        lock_open(),
+        case reserve_path(Path, Name) of
+            ok ->
+                case reserve_file(Path, Name) of
+                    {ok, _Identity} ->
+                        Owner ! {Name, reserved},
+                        guard_reservation(Owner, OwnerMonitor, Path, Name, none);
+                    {error, _} = Error ->
+                        unregister_dets_name(Path, Name),
+                        unlock_open(),
+                        Owner ! {Name, Error}
+                end;
+            {error, _} = Error ->
+                unlock_open(),
+                Owner ! {Name, Error}
         end
-    catch
-        _:{badmatch, {error, Reason}} ->
-            unregister_dets_name(Path),
-            {error, translate_error(Reason)};
-        _:Reason ->
-            unregister_dets_name(Path),
+    end),
+    Name = {shelf_dets, Owner, Lifetime, Guardian},
+    receive
+        {Name, reserved} ->
+            demonitor(Monitor, [flush]),
+            open_reserved(Path, Type, AccessMode, Name, Guardian);
+        {Name, {error, _} = Error} ->
+            demonitor(Monitor, [flush]),
+            Error;
+        {'DOWN', Monitor, process, Guardian, Reason} ->
+            exit({shelf_guardian_failed, Reason})
+    end.
+
+open_reserved(Path, Type, AccessMode, Name, Guardian) ->
+    %% OTP 27 DETS requires a charlist filename (file:* accepts binaries).
+    case dets:open_file(Name, [
+        {file, unicode:characters_to_list(Path)}, {type, Type}, {repair, true}
+    ]) of
+        {ok, Dets} ->
+            %% Repair may have replaced the inode. Publish before releasing
+            %% the node-local opening lock, and before any user decoding.
+            case snapshot_request(Guardian, finish_open) of
+                ok ->
+                    Ets = ets:new(shelf_ets, [Type, AccessMode, {keypos, 1}, {read_concurrency, true}]),
+                    {ok, {Ets, Dets, Guardian}};
+                {error, _} = Error ->
+                    _ = dets:close(Dets),
+                    snapshot_request(Guardian, release_reservation),
+                    Error
+            end;
+        {error, Reason} ->
+            snapshot_request(Guardian, release_reservation),
             {error, translate_error(Reason)}
+    end.
+
+guard_reservation(Owner, Monitor, Path, Name, Snapshot) ->
+    receive
+        {finish_open, Owner, Request} ->
+            Result = retain_current_identity(Path, Name),
+            case Result of
+                ok -> unlock_open();
+                {error, _} -> ok  %% Keep locked until the owner closes DETS.
+            end,
+            Owner ! {Request, Result},
+            guard_reservation(Owner, Monitor, Path, Name, Snapshot);
+        {begin_recovery, Owner, Request} ->
+            %% The existing best-effort recovery can create or repair a file,
+            %% so it needs the same exposure barrier as initial native open.
+            lock_open(),
+            Owner ! {Request, ok},
+            guard_reservation(Owner, Monitor, Path, Name, Snapshot);
+        {finish_recovery, Owner, Request} ->
+            Result = case dets:info(Name) of
+                undefined -> ok; %% Native recovery failed; preserve its keys.
+                _ -> retain_current_identity(Path, Name)
+            end,
+            case Result of
+                ok -> unlock_open();
+                {error, _} -> ok
+            end,
+            Owner ! {Request, Result},
+            guard_reservation(Owner, Monitor, Path, Name, Snapshot);
+        {release_open_lock, Owner, Request} ->
+            unlock_open(),
+            Owner ! {Request, ok},
+            guard_reservation(Owner, Monitor, Path, Name, Snapshot);
+        {acquire_snapshot, Owner, Request} when Snapshot =:= none ->
+            %% The guardian acquires the directory itself: owner death at
+            %% any point (even before the reply) cannot leave it untracked.
+            case make_save_directory(Path, 100) of
+                {ok, Directory} ->
+                    Temporary = {shelf_tmp, make_ref()},
+                    Acquired = {Directory, Temporary},
+                    ets:insert(?REGISTRY, {{snapshot_active, Name}, Name}),
+                    Owner ! {Request, {ok, Acquired}},
+                    guard_reservation(Owner, Monitor, Path, Name, Acquired);
+                {error, _} = Error ->
+                    Owner ! {Request, Error},
+                    guard_reservation(Owner, Monitor, Path, Name, none)
+            end;
+        {acquire_snapshot, Owner, Request} ->
+            %% A failed cleanup remains tracked. Retry that exact directory
+            %% before acquiring another, rather than accumulating leftovers.
+            case cleanup_finished_snapshot(Snapshot, Name) of
+                {ok, nil} ->
+                    ets:delete_object(?REGISTRY, {{snapshot_active, Name}, Name}),
+                    self() ! {acquire_snapshot, Owner, Request},
+                    guard_reservation(Owner, Monitor, Path, Name, none);
+                {error, _} = Error ->
+                    Owner ! {Request, Error},
+                    guard_reservation(Owner, Monitor, Path, Name, Snapshot)
+            end;
+        {{reserve_snapshot, Temporary}, Owner, Request}
+            when Snapshot =/= none, element(2, Snapshot) =:= Temporary ->
+            {Directory, Temporary} = Snapshot,
+            TmpPath = filename:join(Directory, <<"snapshot.dets">>),
+            Reply = case reserve_existing_file(TmpPath, Name) of
+                {ok, _} -> ok;
+                {error, _} = Error -> Error
+            end,
+            Owner ! {Request, Reply},
+            guard_reservation(Owner, Monitor, Path, Name, Snapshot);
+        {confirm_snapshot, Owner, Request} ->
+            %% Original native close AND rename have succeeded. The old
+            %% inode is retired even if subsequent reopen fails; only the
+            %% replacement (reserved before exposure) still needs protection.
+            Owner ! {Request, retain_current_identity(Path, Name)},
+            guard_reservation(Owner, Monitor, Path, Name, Snapshot);
+        {{finish_snapshot, Temporary}, Owner, Request}
+            when Snapshot =/= none, element(2, Snapshot) =:= Temporary ->
+            Result = cleanup_finished_snapshot(Snapshot, Name),
+            Remaining = case Result of
+                {ok, nil} ->
+                    ets:delete_object(?REGISTRY, {{snapshot_active, Name}, Name}),
+                    none;
+                {error, _} -> Snapshot
+            end,
+            Owner ! {Request, Result},
+            guard_reservation(Owner, Monitor, Path, Name, Remaining);
+        {release_reservation, Owner, Request} ->
+            log_snapshot_cleanup(cleanup_dead_snapshot(Snapshot)),
+            unregister_dets_name(Path, Name),
+            unlock_open(),
+            demonitor(Monitor, [flush]),
+            Owner ! {Request, ok};
+        {'DOWN', Monitor, process, Owner, _} ->
+            log_snapshot_cleanup(cleanup_dead_snapshot(Snapshot)),
+            %% This close also serializes behind any pending native open.
+            %% The guardian is not a DETS opening user: close alone cannot
+            %% release the dead owner's handle. Wait for its file server.
+            release_dead_reservation(Path, Name),
+            unlock_open();
+        stop ->
+            demonitor(Monitor, [flush]),
+            ok
+    end.
+
+release_dead_reservation(Path, Name) ->
+    await_dead_dets_close(Name),
+    unregister_dets_name(Path, Name).
+
+await_dead_dets_close(Name) ->
+    %% Capture the PID before close: DETS removes its registry entry before
+    %% its asynchronous file close completes. close/1 serializes behind
+    %% pending opens/closes even when info/2 already returns undefined.
+    ServerBefore = dets:info(Name, owner),
+    _ = dets:close(Name),
+    %% A pending open may only have published its server during the close
+    %% barrier. Conversely, an owner-exit close may already have removed it.
+    Server = case ServerBefore of
+        undefined -> dets:info(Name, owner);
+        _ -> ServerBefore
+    end,
+    case Server of
+        undefined -> ok;
+        Pid ->
+            Monitor = monitor(process, Pid),
+            receive
+                {'DOWN', Monitor, process, Pid, _} -> ok
+            end
+    end,
+    %% Cover a native close that removed its registry entry between the
+    %% lookups above: the file may still be flushing in a pending request.
+    _ = dets:close(Name),
+    ok.
+
+cleanup_dead_snapshot(none) -> {ok, nil};
+cleanup_dead_snapshot({Directory, Temporary}) ->
+    %% Native DETS, not the guardian, owns the dead caller's open count.
+    %% Wait for pending temp opens/closes and the file server before unlink.
+    await_dead_dets_close(Temporary),
+    cleanup_tracked_snapshot_directory(Directory).
+
+cleanup_tracked_snapshot_directory(Directory) ->
+    %% A failed cleanup may have been completed explicitly by the operator.
+    %% Forget an absent tracked directory, but public cleanup still reports
+    %% a missing candidate as FileError.
+    case file:read_link_info(Directory) of
+        {error, enoent} -> {ok, nil};
+        _ -> cleanup_snapshot_directory(Directory)
+    end.
+
+%% Operator-controlled maintenance: abandonment and stopped writers on ALL
+%% hosts are preconditions. No PID probing, sibling sweep, or recursive
+%% deletion. Trusted directories are still required (no replacement races).
+%% The Gleam boundary uses UTF-8 binaries and Result(Nil, ShelfError).
+cleanup_snapshot(Directory, Base) when is_binary(Directory), is_binary(Base) ->
+    case Directory =:= <<>> orelse
+         binary:match(Directory, <<0>>) =/= nomatch orelse
+         binary:match(Base, <<0>>) =/= nomatch of
+        true -> snapshot_invalid(Directory, <<"Path is empty or contains null bytes">>);
+        false ->
+            case validate_path(<<".">>, Base) of
+                {ok, CanonicalBase} ->
+                    Candidate = filename:absname(Directory, CanonicalBase),
+                    %% Inspect the requested leaf BEFORE validate_path follows
+                    %% it. Relative candidates use the resolved trusted base.
+                    case file:read_link_info(Candidate) of
+                        {ok, #file_info{type = symlink}} ->
+                            snapshot_invalid(Candidate, <<"Snapshot is a symbolic link">>);
+                        {error, Reason} when Reason =/= enoent ->
+                            snapshot_file_error(Candidate, read_link_info, Reason);
+                        _ ->
+                            case snapshot_directory_name(filename:basename(Candidate)) of
+                                false ->
+                                    snapshot_invalid(Candidate, <<"Not an exact snapshot directory">>);
+                                true ->
+                                    case validate_path(Directory, Base) of
+                                        {ok, CanonicalBase} ->
+                                            snapshot_invalid(CanonicalBase, <<"Cannot delete the trusted base directory">>);
+                                        {ok, Canonical} -> cleanup_snapshot_directory(Canonical);
+                                        {error, _} = Error -> Error
+                                    end
+                            end
+                    end;
+                {error, _} = Error -> Error
+            end
+    end.
+
+cleanup_snapshot_directory(Directory) ->
+    case snapshot_directory_name(filename:basename(Directory)) of
+        false -> snapshot_invalid(Directory, <<"Not a snapshot directory">>);
+        true ->
+            case file:read_link_info(Directory) of
+                {ok, #file_info{type = directory}} ->
+                    case file:list_dir_all(Directory) of
+                        {ok, Names} ->
+                            case preflight_snapshot(Directory, lists:sort(Names), []) of
+                                {ok, Files} -> delete_snapshot_files(Files, Directory);
+                                {error, _} = Error -> Error
+                            end;
+                        {error, Reason} ->
+                            snapshot_file_error(Directory, list_dir_all, Reason)
+                    end;
+                {ok, _} -> snapshot_invalid(Directory, <<"Snapshot is not a real directory">>);
+                {error, Reason} -> snapshot_file_error(Directory, read_link_info, Reason)
+            end
+    end.
+
+preflight_snapshot(_Directory, [], Files) -> {ok, lists:reverse(Files)};
+preflight_snapshot(Directory, [Name | Rest], Files) ->
+    Path = filename:join(Directory, Name),
+    case file:read_link_info(Path) of
+        {ok, #file_info{type = regular}} ->
+            case snapshot_entry_name(Name) of
+                true -> preflight_snapshot(Directory, Rest, [Path | Files]);
+                false -> snapshot_invalid(Path, <<"Unknown snapshot entry; nothing deleted">>)
+            end;
+        {ok, _} -> snapshot_invalid(Path, <<"Non-regular snapshot entry; nothing deleted">>);
+        {error, Reason} -> snapshot_file_error(Path, read_link_info, Reason)
+    end.
+
+delete_snapshot_files([], Directory) ->
+    case file:del_dir(Directory) of
+        ok -> {ok, nil};
+        {error, Reason} -> snapshot_file_error(Directory, del_dir, Reason)
+    end;
+delete_snapshot_files([Path | Rest], Directory) ->
+    case file:delete(Path) of
+        ok -> delete_snapshot_files(Rest, Directory);
+        {error, Reason} -> snapshot_file_error(Path, delete, Reason)
+    end.
+
+snapshot_directory_name(<<".shelf-save-", Suffix/binary>>) ->
+    case binary:split(Suffix, <<"-">>, [global]) of
+        [Pid, Counter] -> snapshot_digits(Pid) andalso snapshot_digits(Counter);
+        _ -> false
+    end;
+snapshot_directory_name(_) -> false.
+
+snapshot_entry_name(Name) ->
+    case unicode:characters_to_binary(Name) of
+        Binary when is_binary(Binary) -> snapshot_file_name(Binary);
+        _ -> false
+    end.
+
+snapshot_file_name(<<"snapshot.dets">>) -> true;
+snapshot_file_name(<<"snapshot.dets.", Counter/binary>>) -> snapshot_digits(Counter);
+snapshot_file_name(<<"fs_", Suffix/binary>>) ->
+    %% Verified installed OTP 27/28/29 file_sorter:tmp_prefix1/2 and
+    %% next_temp/1: node(), "_", os:getpid(), "_", positive unique, ".",
+    %% numeric sequence. Nodes can themselves contain underscores/dots.
+    case lists:reverse(binary:split(Suffix, <<"_">>, [global])) of
+        [Sequence, Pid | NodeParts] when NodeParts =/= [] ->
+            Node = iolist_to_binary(lists:join(<<"_">>, lists:reverse(NodeParts))),
+            Node =/= <<>> andalso snapshot_digits(Pid) andalso
+                case binary:split(Sequence, <<".">>, [global]) of
+                    [Unique, Counter] ->
+                        snapshot_digits(Unique) andalso snapshot_digits(Counter);
+                    _ -> false
+                end;
+        _ -> false
+    end;
+snapshot_file_name(_) -> false.
+
+snapshot_digits(<<>>) -> false;
+snapshot_digits(Binary) -> snapshot_digits_rest(Binary).
+
+snapshot_digits_rest(<<>>) -> true;
+snapshot_digits_rest(<<Digit, Rest/binary>>) when Digit >= $0, Digit =< $9 ->
+    snapshot_digits_rest(Rest);
+snapshot_digits_rest(_) -> false.
+
+snapshot_invalid(Path, Detail) ->
+    {error, {invalid_path, unicode:characters_to_binary(
+        io_lib:format("~ts: ~ts", [snapshot_path_text(Path), Detail]))}}.
+
+snapshot_path_text(Path) ->
+    %% list_dir_all also exposes non-UTF-8 native filenames. Keep the error
+    %% a valid Gleam String rather than leaking a Unicode conversion tuple.
+    case unicode:characters_to_binary(Path) of
+        Text when is_binary(Text) -> Text;
+        _ -> io_lib:format("~p", [Path])
+    end.
+
+snapshot_file_error(Path, Operation, Reason) ->
+    %% Do not use translate_error: it discards paths for common POSIX errors.
+    %% Deletion is not transactional; preserve remaining entries for retry.
+    {error, {file_error, unicode:characters_to_binary(
+        io_lib:format("Snapshot cleanup ~p failed at ~ts: ~p; "
+                      "cleanup may be partial, inspect remaining entries before retry",
+                      [Operation, snapshot_path_text(Path), Reason]))}}.
+
+log_snapshot_cleanup({ok, nil}) -> ok;
+log_snapshot_cleanup({error, Error}) ->
+    logger:error("Shelf snapshot cleanup failed: ~p", [Error]).
+
+cleanup_finished_snapshot({Directory, Temporary}, Name) ->
+    await_dead_dets_close(Temporary),
+    TmpPath = filename:join(Directory, <<"snapshot.dets">>),
+    %% In this private trusted directory, a remaining temp pathname means
+    %% rename never published that inode. Capture its exact key BEFORE unlink.
+    %% Missing temp (successful rename, even with failed reopen), failed stat,
+    %% or a still-open native temp must conservatively retain reservations.
+    Abandoned = case {dets:info(Temporary), file:read_file_info(TmpPath)} of
+        {undefined, {ok, #file_info{type = regular, major_device = Major,
+                                   minor_device = Minor, inode = Inode}}}
+                when is_integer(Major), Major >= 0,
+                     is_integer(Minor), Minor >= 0,
+                     is_integer(Inode), Inode > 0 ->
+            {{file_identity, Major, Minor, Inode}, Name};
+        _ -> none
+    end,
+    case cleanup_tracked_snapshot_directory(Directory) of
+        {ok, nil} = Success ->
+            case Abandoned of
+                none -> ok;
+                Object ->
+                    ets:delete_object(?REGISTRY, Object)
+            end,
+            Success;
+        {error, _} = Error ->
+            %% Retain both directory tracking and inode protection on failure.
+            Error
+    end.
+
+snapshot_request(Guardian, Operation) ->
+    Request = monitor(process, Guardian),
+    Guardian ! {Operation, self(), Request},
+    %% Like native DETS I/O, acquisition is synchronous: do not time out
+    %% and abandon a directory while the guardian is still acquiring it.
+    receive
+        {Request, Reply} ->
+            demonitor(Request, [flush]),
+            Reply;
+        {'DOWN', Request, process, Guardian, Reason} ->
+            exit({shelf_guardian_failed, Reason})
     end.
 
 %% ── Streaming DETS → ETS loaders ────────────────────────────────────────
@@ -203,6 +639,16 @@ dets_fold_into_ets_strict(Dets, Ets, DecoderFun) ->
     try
         Result = dets:foldl(
             fun(Entry, {Count, Batch}) ->
+                %% Field decoders accept larger tuples; reject them before
+                %% decoding can silently discard persisted fields.
+                case is_tuple(Entry) andalso tuple_size(Entry) =:= 2 of
+                    true -> ok;
+                    false ->
+                        throw({type_mismatch, [
+                            {decode_error, <<"Tuple of size 2">>,
+                                gleam_stdlib:classify_dynamic(Entry), []}
+                        ]})
+                end,
                 case DecoderFun(Entry) of
                     {ok, Pair} ->
                         NewBatch = [Pair | Batch],
@@ -231,10 +677,11 @@ dets_fold_into_ets_strict(Dets, Ets, DecoderFun) ->
         _:CatchReason -> {error, translate_error(CatchReason)}
     end.
 
-%% ── Atomic reload ───────────────────────────────────────────────────────
+%% ── Validated reload ────────────────────────────────────────────────────
 %% Load DETS entries into a scratch ETS table first.  Only replace the
-%% live table contents after the full validation succeeds; on failure the
-%% live ETS is untouched.
+%% live table contents after the full validation succeeds; validation failure
+%% leaves the live ETS untouched. Replacement is clear-then-fill, not a
+%% transaction: concurrent readers can see an empty or partially filled table.
 
 reload_atomic(Ets, Dets, DecoderFun) ->
     case check_owner(Ets) of
@@ -248,9 +695,8 @@ reload_atomic_validated(Ets, Dets, DecoderFun) ->
     try
         case dets_fold_into_ets_strict(Dets, Scratch, DecoderFun) of
             {ok, nil} ->
-                %% Validation passed — swap contents.
                 ets:delete_all_objects(Ets),
-                ets:insert(Ets, ets:tab2list(Scratch)),
+                copy_reload_table(Ets, Scratch, Type),
                 ets:delete(Scratch),
                 {ok, nil};
             {error, _} = Err ->
@@ -263,19 +709,45 @@ reload_atomic_validated(Ets, Dets, DecoderFun) ->
             {error, translate_error(Reason)}
     end.
 
-%% ── Guardian ────────────────────────────────────────────────────────────
+%% Scratch is owned by this process and is not modified during traversal,
+%% so neither selection continuations nor key traversal need safe_fixtable.
+copy_reload_table(Ets, Scratch, set) ->
+    copy_reload_set(Ets, ets:select(Scratch, [{'_', [], ['$_']}], ?LOAD_BATCH_SIZE));
+copy_reload_table(Ets, Scratch, Type) when Type =:= bag; Type =:= duplicate_bag ->
+    copy_reload_bag(Ets, Scratch, ets:first(Scratch)).
 
-stop_guardian(Guardian) ->
-    Guardian ! stop,
-    ok.
+copy_reload_set(_Ets, '$end_of_table') ->
+    ok;
+copy_reload_set(Ets, {Batch, Continuation}) ->
+    ets:insert(Ets, Batch),
+    copy_reload_set(Ets, ets:select(Continuation)).
+
+%% Chunked select does not preserve bag lookup order across chunk boundaries.
+%% Copy each key's objects in lookup order instead, retaining duplicate_bag
+%% multiplicity. Peak transfer memory depends on the largest key group, which
+%% can be the entire table; bags do not have a fixed LOAD_BATCH_SIZE bound.
+copy_reload_bag(Ets, Scratch, '$end_of_table') ->
+    %% first/next use this atom as a sentinel, but the old tab2list transfer
+    %% also handled it as a stored key. Since live ETS starts empty, membership
+    %% there distinguishes an unvisited key from the actual end of traversal.
+    case ets:member(Scratch, '$end_of_table') andalso
+         not ets:member(Ets, '$end_of_table') of
+        true -> copy_reload_bag_key(Ets, Scratch, '$end_of_table');
+        false -> ok
+    end;
+copy_reload_bag(Ets, Scratch, Key) ->
+    copy_reload_bag_key(Ets, Scratch, Key).
+
+copy_reload_bag_key(Ets, Scratch, Key) ->
+    ets:insert(Ets, ets:lookup(Scratch, Key)),
+    copy_reload_bag(Ets, Scratch, ets:next(Scratch, Key)).
 
 %% ── Cleanup ─────────────────────────────────────────────────────────────
 %% Delete ETS table and close DETS without saving. Used on validation failure
 %% and when a with_table scope cannot retain a retryable close failure.
 
 cleanup(Ets, Dets, Guardian) ->
-    %% The ETS reference identifies this handle's lifetime; the DETS atom can
-    %% already belong to a different table reopened by the callback. Never
+    %% The ETS reference identifies this handle's lifetime. Never
     %% look up its path or close it after the original ETS handle is gone.
     case check_owner(Ets) of
         {error, _} = Error -> Error;
@@ -317,21 +789,19 @@ preserve_table_after_close_error(_Path, table_closed) -> false;
 preserve_table_after_close_error(undefined, _Reason) -> false;
 preserve_table_after_close_error(_Path, _Reason) -> true.
 
-finalize_close(Ets, Dets, Guardian, Path) ->
-    stop_guardian(Guardian),
+finalize_close(Ets, Dets, Guardian, _Path) ->
     CloseResult = close_dets_handle(Dets),
     _ = (catch ets:delete(Ets)),
-    unregister_dets_name(Path, Dets),
+    snapshot_request(Guardian, release_reservation),
     case CloseResult of
         ok -> {ok, nil};
         {error, Reason} -> {error, Reason}
     end.
 
-teardown_resources(Ets, Dets, Guardian, Path) ->
-    stop_guardian(Guardian),
+teardown_resources(Ets, Dets, Guardian, _Path) ->
     _ = close_dets_handle(Dets),
     _ = (catch ets:delete(Ets)),
-    unregister_dets_name(Path, Dets),
+    snapshot_request(Guardian, release_reservation),
     ok.
 
 close_dets_handle(Dets) ->
@@ -346,7 +816,7 @@ close_dets_handle(Dets) ->
 dets_to_path(Dets) ->
     case dets:info(Dets, filename) of
         undefined -> undefined;
-        Filename -> list_to_binary(Filename)
+        Filename -> unicode:characters_to_binary(Filename)
     end.
 
 %% ── Insert ──────────────────────────────────────────────────────────────
@@ -436,10 +906,31 @@ to_list(Ets) ->
     end.
 
 fold(Ets, Fun, Acc0) ->
-    try ets:foldl(Fun, Acc0, Ets) of
-        Result -> {ok, Result}
+    Tag = make_ref(),
+    Callback = fun(Entry, Acc) ->
+        try Fun(Entry, Acc)
+        catch Class:Reason:Stack ->
+            %% ets:foldl's cleanup can itself raise badarg if the callback
+            %% deleted the table. Preserve the original even in that case.
+            put(Tag, {Class, Reason, Stack}),
+            throw(Tag)
+        end
+    end,
+    Result = try ets:foldl(Callback, Acc0, Ets) of
+        Value -> {ok, Value}
     catch
-        _:Reason -> {error, translate_error(Reason)}
+        _:StorageReason -> {error, StorageReason}
+    end,
+    %% A private per-invocation key also isolates nested folds and ordinary
+    %% accumulator values. Erase before either translating or re-raising.
+    case erase(Tag) of
+        undefined ->
+            case Result of
+                {ok, _} -> Result;
+                {error, Reason} -> {error, translate_error(Reason)}
+            end;
+        {Class, Reason, Stack} ->
+            erlang:raise(Class, Reason, Stack)
     end.
 
 size(Ets) ->
@@ -463,9 +954,93 @@ check_owner(Ets) ->
         _ -> {error, not_owner}
     end.
 
+validate_owner(Ets) ->
+    case check_owner(Ets) of
+        ok -> {ok, nil};
+        {error, _} = Error -> Error
+    end.
+
+%% Data mutations may also be performed by non-owners of public tables.
+%% Keep this separate from check_owner: lifecycle operations remain owner-only.
+check_write_access(Ets) ->
+    case check_owner(Ets) of
+        ok -> ok;
+        {error, table_closed} = Error -> Error;
+        {error, not_owner} ->
+            case ets:info(Ets, protection) of
+                public -> ok;
+                undefined -> {error, table_closed};
+                _ -> {error, not_owner}
+            end
+    end.
+
+validate_write_access(Ets) ->
+    case check_write_access(Ets) of
+        ok -> {ok, nil};
+        {error, _} = Error -> Error
+    end.
+
+%% Fun is a zero-argument Gleam callback returning Result(a, ShelfError).
+%% Invoke it in the requesting process and preserve both its result and any
+%% exception. Protected and write-back operations never acquire a lock.
+with_write_access(Ets, WriteMode, Concurrency, Fun) ->
+    with_access(Ets, WriteMode, Concurrency, Fun, fun check_write_access/1).
+
+with_lifecycle_access(Ets, WriteMode, Concurrency, Fun) ->
+    with_access(Ets, WriteMode, Concurrency, Fun, fun check_owner/1).
+
+with_access(Ets, WriteMode, Concurrency, Fun, Check)
+        when (WriteMode =:= write_back orelse WriteMode =:= write_through),
+             (Concurrency =:= serialized orelse Concurrency =:= caller_managed),
+             is_function(Fun, 0) ->
+    case Check(Ets) of
+        {error, _} = Error -> Error;
+        ok when WriteMode =:= write_through, Concurrency =:= serialized ->
+            case ets:info(Ets, protection) of
+                public -> with_access_lock(Ets, Fun, Check);
+                undefined -> {error, table_closed};
+                _ -> Fun()
+            end;
+        ok -> Fun()
+    end.
+
+with_access_lock(Ets, Fun, Check) ->
+    %% global locks are not reference-counted for the same requester.
+    %% User callbacks (notably reload decoders) can reenter this gate, so
+    %% only the outermost scope may acquire/release it. The marker belongs
+    %% solely to this process and this unnamed table's lifetime.
+    Marker = {?MODULE, write_access_lock, Ets},
+    case get(Marker) of
+        held -> checked_access_callback(Ets, Fun, Check);
+        undefined -> with_outer_access_lock(Ets, Fun, Check, Marker)
+    end.
+
+with_outer_access_lock(Ets, Fun, Check, Marker) ->
+    %% An unnamed ETS reference is unique to this table lifetime. Both
+    %% lifecycle and mutation wrappers use the same node-local resource.
+    %% OTP monitors the requesting process and releases the lock on death.
+    %% Acquisition waits indefinitely, like native synchronous DETS I/O.
+    Lock = {{shelf_write_access, Ets}, self()},
+    true = global:set_lock(Lock, [node()]),
+    try
+        put(Marker, held),
+        checked_access_callback(Ets, Fun, Check)
+    after
+        erase(Marker),
+        global:del_lock(Lock, [node()])
+    end.
+
+checked_access_callback(Ets, Fun, Check) ->
+    %% Recheck after waiting AND on reentry: a callback may have closed the
+    %% table or changed its protection since the outer scope acquired it.
+    case Check(Ets) of
+        ok -> Fun();
+        {error, _} = Error -> Error
+    end.
+
 %% Atomic save: snapshot ETS to a temp DETS file, then rename over the original.
 %% This prevents data loss if the process is killed mid-save.
-save(Ets, Dets) ->
+save(Ets, {shelf_dets, _Owner, _Lifetime, Guardian} = Dets) ->
     case check_owner(Ets) of
         {error, _} = Err -> Err;
         ok ->
@@ -475,23 +1050,62 @@ save(Ets, Dets) ->
                     undefined ->
                         {error, table_closed};
                     _ ->
-                        TmpPath = <<OrigPath/binary, ".tmp">>,
                         Type = dets:info(Dets, type),
-                        safe_save_impl(Ets, Dets, OrigPath, TmpPath, Type)
+                        case snapshot_request(Guardian, acquire_snapshot) of
+                            {ok, {Directory, Temporary}} ->
+                                TmpPath = filename:join(Directory, <<"snapshot.dets">>),
+                                SaveResult = try
+                                    safe_save_impl(Ets, Dets, OrigPath, TmpPath, Type, Temporary)
+                                catch
+                                    _:SaveReason -> {error, translate_error(SaveReason)}
+                                end,
+                                CleanupResult = snapshot_request(Guardian, {finish_snapshot, Temporary}),
+                                combine_snapshot_results(SaveResult, CleanupResult);
+                            {error, {file_error, _}} = IdentityError ->
+                                IdentityError;
+                            {error, {invalid_path, _}} = CleanupError ->
+                                CleanupError;
+                            {error, TempReason} ->
+                                %% Keep the save error's native failure detail,
+                                %% as for a failed snapshot/open/rename below.
+                                {error, translate_error({badmatch, {error, TempReason}})}
+                        end
                 end
             catch
                 _:Reason -> {error, translate_error(Reason)}
             end
     end.
 
-safe_save_impl(Ets, Dets, OrigPath, TmpPath, Type) ->
-    TmpPathList = binary_to_list(TmpPath),
-    OrigPathList = binary_to_list(OrigPath),
-    TmpName = {shelf_tmp, make_ref()},
+combine_snapshot_results({ok, nil}, CleanupResult) -> CleanupResult;
+combine_snapshot_results({error, _} = SaveError, CleanupResult) ->
+    log_snapshot_cleanup(CleanupResult),
+    SaveError.
+
+make_save_directory(_Path, 0) ->
+    {error, {file_error, temp_directory, eexist}};
+make_save_directory(Path, Attempts) ->
+    Suffix = integer_to_binary(erlang:unique_integer([positive, monotonic])),
+    Pid = list_to_binary(os:getpid()),
+    Directory = filename:join(filename:dirname(Path),
+        <<".shelf-save-", Pid/binary, "-", Suffix/binary>>),
+    case file:make_dir(Directory) of
+        ok ->
+            case file:change_mode(Directory, 8#700) of
+                ok -> {ok, Directory};
+                {error, Reason} ->
+                    _ = file:del_dir(Directory),
+                    {error, {file_error, Directory, Reason}}
+            end;
+        {error, eexist} -> make_save_directory(Path, Attempts - 1);
+        {error, Reason} -> {error, {file_error, Directory, Reason}}
+    end.
+
+safe_save_impl(Ets, Dets, OrigPath, TmpPath, Type, TmpName) ->
     try
+        Metadata = save_metadata(read_original, OrigPath),
         %% 1. Open temp DETS
         {ok, TmpDets} = dets:open_file(TmpName, [
-            {file, TmpPathList},
+            {file, unicode:characters_to_list(TmpPath)},
             {type, Type},
             {repair, false}
         ]),
@@ -499,14 +1113,30 @@ safe_save_impl(Ets, Dets, OrigPath, TmpPath, Type) ->
         TmpDets = ets:to_dets(Ets, TmpDets),
         %% 3. Close temp (flushes to disk)
         ok = dets:close(TmpDets),
+        %% Restore and verify POSIX access metadata before closing the original.
+        %% Ownership writes can clear set-id bits, so mode must be applied last.
+        %% Any failure leaves the original DETS open and its data untouched.
+        ok = apply_save_metadata(TmpPath, Metadata),
+        %% Reserve the replacement BEFORE original close/rename can expose
+        %% it, after restoring and verifying its POSIX access metadata.
+        {shelf_dets, _, _, Guardian} = Dets,
+        case snapshot_request(Guardian, {reserve_snapshot, TmpName}) of
+            ok -> ok;
+            {error, IdentityError} -> throw({snapshot_identity, IdentityError})
+        end,
         %% 4. Close original DETS
         ok = dets:close(Dets),
         %% 5. Atomic rename (POSIX guarantees this is atomic)
-        ok = file:rename(TmpPathList, OrigPathList),
-        %% 6. Reopen DETS at original path with the same atom name
+        ok = file:rename(TmpPath, OrigPath),
+        case snapshot_request(Guardian, confirm_snapshot) of
+            ok -> ok;
+            {error, ConfirmationError} ->
+                throw({snapshot_identity, ConfirmationError})
+        end,
+        %% 6. Reopen DETS using the same lifetime reservation
         DetsName = Dets,
         {ok, _} = dets:open_file(DetsName, [
-            {file, OrigPathList},
+            {file, unicode:characters_to_list(OrigPath)},
             {type, Type},
             {repair, true}
         ]),
@@ -515,21 +1145,64 @@ safe_save_impl(Ets, Dets, OrigPath, TmpPath, Type) ->
         _:Error ->
             %% Clean up temp file on failure
             _ = (catch dets:close(TmpName)),
-            _ = (catch file:delete(TmpPathList)),
             %% Try to reopen original if it was closed
             %% Opening an already-open DETS table again increments this
             %% caller's open count. A later cleanup would then leave DETS
             %% open, and a reopened table could read stale disk contents.
-            case dets:info(Dets) of
+            Recovery = case dets:info(Dets) of
                 undefined ->
+                    RecoveryGuardian = element(4, Dets),
+                    ok = snapshot_request(RecoveryGuardian, begin_recovery),
                     _ = (catch dets:open_file(Dets, [
-                        {file, OrigPathList},
+                        {file, unicode:characters_to_list(OrigPath)},
                         {type, Type},
                         {repair, true}
-                    ]));
+                    ])),
+                    case snapshot_request(RecoveryGuardian, finish_recovery) of
+                        ok -> ok;
+                        {error, _} = ReservationError ->
+                            %% Never leave a recovered native handle active
+                            %% without its identity, or unlock before close.
+                            _ = dets:close(Dets),
+                            snapshot_request(RecoveryGuardian, release_open_lock),
+                            ReservationError
+                    end;
                 _ -> ok
             end,
-            {error, translate_error(Error)}
+            case Recovery of
+                {error, _} -> Recovery;
+                ok ->
+                    case Error of
+                        {snapshot_identity, Detail} -> {error, Detail};
+                        _ -> {error, translate_error(Error)}
+                    end
+            end
+    end.
+
+%% Only POSIX mode/uid/gid are represented here, not ACLs or extended metadata.
+save_metadata(Stage, Path) ->
+    case file:read_file_info(Path) of
+        {ok, #file_info{mode = Mode, uid = Uid, gid = Gid}} ->
+            {Mode band 8#7777, Uid, Gid};
+        {error, Reason} ->
+            error({file_error, Path, {native_metadata, Stage, Reason}})
+    end.
+
+apply_save_metadata(Path, {Mode, Uid, Gid} = Expected) ->
+    write_save_metadata(apply_owner, Path, #file_info{uid = Uid, gid = Gid}),
+    write_save_metadata(apply_mode, Path, #file_info{mode = Mode}),
+    case save_metadata(verify_snapshot, Path) of
+        Expected -> ok;
+        Actual ->
+            error({file_error, Path, {native_metadata, verify_snapshot,
+                {mismatch, Expected, Actual}}})
+    end.
+
+write_save_metadata(Stage, Path, Info) ->
+    case file:write_file_info(Path, Info) of
+        ok -> ok;
+        {error, Reason} ->
+            error({file_error, Path, {native_metadata, Stage, Reason}})
     end.
 
 %% Flush DETS write buffer to OS.
@@ -554,54 +1227,80 @@ update_counter(Ets, Key, Increment) ->
     try {ok, ets:update_counter(Ets, Key, Increment)}
     catch
         error:badarg ->
-            case ets:info(Ets, owner) of
-                undefined ->
-                    {error, table_closed};
-                OwnerPid when OwnerPid =:= self() ->
-                    %% Owner, so badarg is a data problem
-                    case ets:lookup(Ets, Key) of
-                        [] -> {error, not_found};
-                        _ -> {error, {erlang_error, <<"update_counter failed: value is not an integer">>}}
-                    end;
-                _OtherPid ->
-                    {error, not_owner}
+            case check_write_access(Ets) of
+                ok -> counter_data_error(Ets, Key);
+                {error, _} = Error -> Error
             end;
         _:Reason -> {error, classify_ets_error(Ets, Reason)}
     end.
 
+counter_data_error(Ets, Key) ->
+    try ets:lookup(Ets, Key) of
+        [] -> {error, not_found};
+        _ -> {error, {erlang_error, <<"update_counter failed: value is not an integer">>}}
+    catch
+        %% A public table's owner may exit between the permission check
+        %% and lookup. Do not leak that race as an unhandled badarg.
+        error:badarg -> {error, classify_ets_error(Ets, badarg)}
+    end.
+
 %% ── Targeted DETS operations (for WriteThrough mode) ────────────────────
 
-dets_insert(Dets, Object) ->
+dets_insert(Ets, Dets, Object) ->
+    case check_write_access(Ets) of
+        ok -> dets_insert_validated(Dets, Object);
+        {error, _} = Error -> Error
+    end.
+
+dets_insert_validated(Dets, Object) ->
     try dets:insert(Dets, Object) of
-        ok -> {ok, nil}
+        ok -> {ok, nil};
+        {error, Reason} -> {error, translate_error(Reason)}
     catch
         _:Reason -> {error, translate_error(Reason)}
     end.
 
-dets_insert_list(Dets, Objects) ->
-    try dets:insert(Dets, Objects) of
-        ok -> {ok, nil}
-    catch
-        _:Reason -> {error, translate_error(Reason)}
+dets_insert_list(Ets, Dets, Objects) ->
+    dets_insert(Ets, Dets, Objects).
+
+dets_delete_key(Ets, Dets, Key) ->
+    case check_write_access(Ets) of
+        ok -> dets_delete_key_validated(Dets, Key);
+        {error, _} = Error -> Error
     end.
 
-dets_delete_key(Dets, Key) ->
+dets_delete_key_validated(Dets, Key) ->
     try dets:delete(Dets, Key) of
-        ok -> {ok, nil}
+        ok -> {ok, nil};
+        {error, Reason} -> {error, translate_error(Reason)}
     catch
         _:Reason -> {error, translate_error(Reason)}
     end.
 
-dets_delete_object(Dets, Key, Value) ->
+dets_delete_object(Ets, Dets, Key, Value) ->
+    case check_write_access(Ets) of
+        ok -> dets_delete_object_validated(Dets, Key, Value);
+        {error, _} = Error -> Error
+    end.
+
+dets_delete_object_validated(Dets, Key, Value) ->
     try dets:delete_object(Dets, {Key, Value}) of
-        ok -> {ok, nil}
+        ok -> {ok, nil};
+        {error, Reason} -> {error, translate_error(Reason)}
     catch
         _:Reason -> {error, translate_error(Reason)}
     end.
 
-dets_delete_all(Dets) ->
+dets_delete_all(Ets, Dets) ->
+    case check_write_access(Ets) of
+        ok -> dets_delete_all_validated(Dets);
+        {error, _} = Error -> Error
+    end.
+
+dets_delete_all_validated(Dets) ->
     try dets:delete_all_objects(Dets) of
-        ok -> {ok, nil}
+        ok -> {ok, nil};
+        {error, Reason} -> {error, translate_error(Reason)}
     catch
         _:Reason -> {error, translate_error(Reason)}
     end.
@@ -612,8 +1311,10 @@ translate_error(not_found) -> not_found;
 translate_error(key_already_present) -> key_already_present;
 translate_error(name_conflict) -> name_conflict;
 translate_error(not_owner) -> not_owner;
-translate_error(type_mismatch) -> type_mismatch;
-translate_error({type_mismatch, Errors}) -> {type_mismatch, Errors};
+translate_error({type_mismatch, Filename}) ->
+    {file_error, unicode:characters_to_binary(
+        io_lib:format("DETS file has a different table type: ~ts", [Filename])
+    )};
 translate_error({invalid_path, Msg}) -> {invalid_path, Msg};
 translate_error(table_closed) -> table_closed;
 translate_error(badarg) -> table_closed;
@@ -626,20 +1327,13 @@ translate_error({error, Reason}) -> translate_error(Reason);
 translate_error(Reason) ->
     {erlang_error, list_to_binary(io_lib:format("~p", [Reason]))}.
 
-%% Classify an ETS badarg error: is the table closed, or is the caller
-%% not the owner?  For `protected` tables, writes from non-owners raise
-%% badarg just like a deleted table does.
+%% Public non-owners have the same data-error classification as the owner.
+%% Protected non-owner writes raise badarg just like a deleted table does.
 classify_ets_error(Ets, badarg) ->
-    case ets:info(Ets, owner) of
-        undefined ->
-            %% Table doesn't exist — genuinely closed / deleted
-            table_closed;
-        OwnerPid when OwnerPid =:= self() ->
-            %% We are the owner but still got badarg — bad arguments
+    case check_write_access(Ets) of
+        ok ->
             {erlang_error, <<"ETS badarg: invalid arguments">>};
-        _OtherPid ->
-            %% Table exists but we aren't the owner
-            not_owner
+        {error, Reason} -> Reason
     end;
 classify_ets_error(_Ets, Reason) ->
     translate_error(Reason).
@@ -647,21 +1341,61 @@ classify_ets_error(_Ets, Reason) ->
 %% ── Path validation ────────────────────────────────────────────────────
 
 validate_path(Path, BaseDirectory) ->
-    BaseAbs = filename:absname(binary_to_list(BaseDirectory)),
-    Resolved = filename:absname(binary_to_list(Path), BaseAbs),
-    %% Normalize by splitting and rejoining (resolves . and ..)
-    Normalized = normalize_path(Resolved),
-    NormalizedBase = normalize_path(BaseAbs),
-    %% Ensure the resolved path is inside the base directory.
-    %% We must check for a directory boundary to prevent sibling directory
-    %% bypass (e.g. base="/app/data" must not match "/app/data_sibling/x").
-    case Normalized =:= NormalizedBase orelse
-         lists:prefix(NormalizedBase ++ "/", Normalized) of
-        true ->
-            {ok, list_to_binary(Normalized)};
-        false ->
-            {error, {invalid_path, <<"Path escapes base directory">>}}
+    case resolve_path(filename:absname(BaseDirectory)) of
+        {ok, Base} ->
+            case resolve_path(filename:absname(Path, Base)) of
+                {ok, Resolved} ->
+                    %% Component comparison handles root and sibling names.
+                    case lists:prefix(filename:split(Base), filename:split(Resolved)) of
+                        true ->
+                            case unicode:characters_to_binary(Resolved) of
+                                Canonical when is_binary(Canonical) -> {ok, Canonical};
+                                _ -> {error, {invalid_path, <<"Path is not valid UTF-8">>}}
+                            end;
+                        false -> {error, {invalid_path, <<"Path escapes base directory">>}}
+                    end;
+                {error, _} = Error -> Error
+            end;
+        {error, _} = Error -> Error
     end.
+
+%% Resolve links before processing "..", including links at the leaf.
+%% Missing components are allowed for paths that will be created later;
+%% DETS open still requires existing parent directories. A bounded link
+%% count rejects loops. This is not a sandbox against concurrent replacement.
+resolve_path(Path) ->
+    [Root | Parts] = filename:split(Path),
+    resolve_parts(Parts, Root, 40).
+
+resolve_parts([], Current, _LinksLeft) -> {ok, Current};
+resolve_parts([<<".">> | Rest], Current, LinksLeft) ->
+    resolve_parts(Rest, Current, LinksLeft);
+resolve_parts([<<"..">> | Rest], Current, LinksLeft) ->
+    resolve_parts(Rest, filename:dirname(Current), LinksLeft);
+resolve_parts([Part | Rest], Current, LinksLeft) ->
+    Candidate = filename:join(Current, Part),
+    case file:read_link_info(Candidate) of
+        {ok, #file_info{type = symlink}} when LinksLeft =:= 0 ->
+            {error, {invalid_path, <<"Too many symbolic links">>}};
+        {ok, #file_info{type = symlink}} ->
+            case file:read_link(Candidate) of
+                {ok, Target} ->
+                    Absolute = filename:absname(Target, Current),
+                    [Root | TargetParts] = filename:split(Absolute),
+                    resolve_parts(TargetParts ++ Rest, Root, LinksLeft - 1);
+                {error, Reason} -> path_resolution_error(Reason)
+            end;
+        {ok, #file_info{type = directory}} ->
+            resolve_parts(Rest, Candidate, LinksLeft);
+        {ok, _} when Rest =:= [] -> {ok, Candidate};
+        {ok, _} -> path_resolution_error(enotdir);
+        {error, enoent} -> resolve_parts(Rest, Candidate, LinksLeft);
+        {error, Reason} -> path_resolution_error(Reason)
+    end.
+
+path_resolution_error(Reason) ->
+    {error, {invalid_path, unicode:characters_to_binary(
+        io_lib:format("Cannot resolve path: ~p", [Reason]))}}.
 
 normalize_path(Path) ->
     Parts = filename:split(Path),
@@ -672,6 +1406,8 @@ normalize_parts([], Acc) ->
     lists:reverse(Acc);
 normalize_parts(["." | Rest], Acc) ->
     normalize_parts(Rest, Acc);
+normalize_parts([".." | Rest], ["/"]) ->
+    normalize_parts(Rest, ["/"]);
 normalize_parts([".." | Rest], [_ | Acc]) ->
     normalize_parts(Rest, Acc);
 normalize_parts([".." | Rest], []) ->

@@ -1,0 +1,13 @@
+package = "shelf"
+kind = "Added"
+body = '''
+Public tables support cross-process writes with configurable WriteThrough coordination.
+
+Use `shelf.access_mode(shelf.Public)` with `open_config` for sets, bags, and
+duplicate bags. Protected remains the default. Public WriteThrough serializes
+complete mutations and owner lifecycle operations by default;
+`shelf.write_through_concurrency(shelf.CallerManaged)` lets applications
+supply their own coordination. Lifecycle operations remain owner-only, and
+WriteBack keeps direct ETS writes. Serialization does not make paired
+ETS/DETS writes crash-atomic.
+'''
