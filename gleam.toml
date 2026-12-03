@@ -1,5 +1,5 @@
 name = "shelf"
-version = "1.1.0"
+version = "1.1.4"
 description = "Persistent ETS tables backed by DETS — fast in-memory access with automatic disk persistence for the BEAM"
 licences = ["MIT"]
 repository = { type = "github", user = "tylerbutler", repo = "shelf" }
@@ -14,7 +14,7 @@ gleam_erlang = ">= 1.0.0 and < 2.0.0"
 unitest = ">= 1.6.1 and < 2.0.0"
 
 [tools.licence_audit]
-allow = ["Apache-2.0", "MIT"]
+allow = ["Apache-2.0", "BSD-3-Clause", "MIT"]
 deny = []
 
 [tools.trellis]
@@ -25,6 +25,11 @@ exact_tag_format = "v{version}"
 
 [tools.trellis.publish.lifecycle]
 packages = { "." = "hex", examples = "workspace" }
+
+[tools.trellis.release]
+resume = true
+auto_pre = true
+skip_unchanged = true
 
 [tools.trellis.changelog]
 strictness = "warn"

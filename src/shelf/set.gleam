@@ -6,9 +6,10 @@
 /// data is saved back to disk.
 ///
 /// **Ownership**: The process that calls `open()` owns the table. Reads
-/// work from any process; writes and lifecycle ops (`insert`, `delete_*`,
-/// `update_counter`, `save`, `reload`, `sync`, `close`) are owner-only
-/// and return `Error(NotOwner)` from other processes.
+/// work from any process. Writes are owner-only unless configured Public.
+/// Lifecycle operations (`save`, `reload`, `sync`, `close`) remain owner-only
+/// and return `Error(NotOwner)` from other processes. See `shelf.AccessMode`
+/// and `shelf.WriteThroughConcurrency`.
 ///
 /// ## Example
 ///
@@ -47,6 +48,7 @@ pub opaque type PersistentSet(k, v) {
     guardian: GuardianReference,
     write_mode: shelf.WriteMode,
     entry_decoder: Decoder(#(k, v)),
+    concurrency: shelf.WriteThroughConcurrency,
   )
 }
 
@@ -90,6 +92,7 @@ pub fn open_config(
     guardian: result.2,
     write_mode: result.3,
     entry_decoder: result.4,
+    concurrency: shelf.get_write_through_concurrency(config),
   ))
 }
 
@@ -128,6 +131,11 @@ pub fn open(
 /// operations on the handle return `Error(TableClosed)`.
 ///
 pub fn close(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
+  use <- internal.with_lifecycle_access(
+    table.ets,
+    table.write_mode,
+    table.concurrency,
+  )
   internal.close(table.ets, table.dets, table.guardian)
 }
 
@@ -207,6 +215,11 @@ pub fn to_list(
 
 /// Fold over all entries. Order is unspecified.
 ///
+/// Returns `Error(TableClosed)` if the ETS table is closed or deleted.
+/// Callback exceptions, including panics and failed assertions, propagate
+/// with their original Erlang class, reason, and stack trace. This also applies
+/// if the callback closes the table before it raises.
+///
 pub fn fold(
   over table: PersistentSet(k, v),
   from initial: acc,
@@ -233,7 +246,14 @@ pub fn insert(
   key key: k,
   value value: v,
 ) -> Result(Nil, ShelfError) {
-  internal.generic_insert(table.ets, table.dets, table.write_mode, key, value)
+  internal.generic_insert(
+    table.ets,
+    table.dets,
+    table.write_mode,
+    table.concurrency,
+    key,
+    value,
+  )
 }
 
 /// Insert multiple key-value pairs at once.
@@ -242,7 +262,13 @@ pub fn insert_list(
   into table: PersistentSet(k, v),
   entries entries: List(#(k, v)),
 ) -> Result(Nil, ShelfError) {
-  internal.generic_insert_list(table.ets, table.dets, table.write_mode, entries)
+  internal.generic_insert_list(
+    table.ets,
+    table.dets,
+    table.write_mode,
+    table.concurrency,
+    entries,
+  )
 }
 
 /// Insert a key-value pair only if the key does not already exist.
@@ -250,14 +276,19 @@ pub fn insert_list(
 /// Returns `Error(KeyAlreadyPresent)` if the key exists.
 ///
 /// In WriteThrough mode, uniqueness is checked in ETS first, then DETS
-/// is written, then ETS. Since writes are owner-only (single process),
-/// there is no race between the check and write.
+/// is written, then ETS. Public WriteThrough tables serialize this whole
+/// operation unless CallerManaged coordination is selected.
 ///
 pub fn insert_new(
   into table: PersistentSet(k, v),
   key key: k,
   value value: v,
 ) -> Result(Nil, ShelfError) {
+  use <- internal.with_write_access(
+    table.ets,
+    table.write_mode,
+    table.concurrency,
+  )
   case table.write_mode {
     shelf.WriteThrough -> {
       // Check uniqueness in ETS first
@@ -266,7 +297,9 @@ pub fn insert_new(
         True -> Error(shelf.KeyAlreadyPresent)
         False -> {
           // DETS first, then ETS
-          use _ <- result.try(internal.dets_insert(table.dets, #(key, value)))
+          use _ <- result.try(
+            internal.dets_insert(table.ets, table.dets, #(key, value)),
+          )
           internal.insert(table.ets, table.dets, #(key, value))
         }
       }
@@ -283,7 +316,13 @@ pub fn delete_key(
   from table: PersistentSet(k, v),
   key key: k,
 ) -> Result(Nil, ShelfError) {
-  internal.generic_delete_key(table.ets, table.dets, table.write_mode, key)
+  internal.generic_delete_key(
+    table.ets,
+    table.dets,
+    table.write_mode,
+    table.concurrency,
+    key,
+  )
 }
 
 /// Atomic Compare-and-Delete: delete the entry only if both key and value match.
@@ -303,6 +342,7 @@ pub fn delete_object(
     table.ets,
     table.dets,
     table.write_mode,
+    table.concurrency,
     key,
     value,
   )
@@ -314,7 +354,12 @@ pub fn delete_object(
 /// is removed. To release the table entirely, use `close`.
 ///
 pub fn delete_all(from table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
-  internal.generic_delete_all(table.ets, table.dets, table.write_mode)
+  internal.generic_delete_all(
+    table.ets,
+    table.dets,
+    table.write_mode,
+    table.concurrency,
+  )
 }
 
 // ── Persistence ─────────────────────────────────────────────────────────
@@ -336,6 +381,11 @@ pub fn delete_all(from table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
 /// ```
 ///
 pub fn save(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
+  use <- internal.with_lifecycle_access(
+    table.ets,
+    table.write_mode,
+    table.concurrency,
+  )
   internal.save(table.ets, table.dets)
 }
 
@@ -346,10 +396,15 @@ pub fn save(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
 /// the live table and fills it in selection batches. This is not transactional:
 /// concurrent readers can see empty or partially reloaded contents.
 ///
-/// Only useful in WriteBack mode — in WriteThrough mode, ETS and
-/// DETS are always in sync.
+/// Normally used in WriteBack mode. In WriteThrough mode this can also
+/// restore ETS after an interrupted compound write.
 ///
 pub fn reload(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
+  use <- internal.with_lifecycle_access(
+    table.ets,
+    table.write_mode,
+    table.concurrency,
+  )
   internal.generic_reload(table.ets, table.dets, table.entry_decoder)
 }
 
@@ -363,6 +418,11 @@ pub fn reload(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
 /// for what `sync()` does and does not guarantee.
 ///
 pub fn sync(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
+  use <- internal.with_lifecycle_access(
+    table.ets,
+    table.write_mode,
+    table.concurrency,
+  )
   internal.sync_dets(table.ets, table.dets)
 }
 
@@ -372,8 +432,6 @@ pub fn sync(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
 ///
 /// The value associated with the key must be an integer. Returns the
 /// new value after incrementing. The increment can be negative.
-/// Only the table owner can update a counter; other processes receive
-/// `Error(NotOwner)` and must send update requests to the owner.
 ///
 /// ```gleam
 /// let assert Ok(Nil) = set.insert(into: table, key: "hits", value: 0)
@@ -389,10 +447,15 @@ pub fn update_counter(
   key key: k,
   increment amount: Int,
 ) -> Result(Int, ShelfError) {
+  use <- internal.with_write_access(
+    table.ets,
+    table.write_mode,
+    table.concurrency,
+  )
   use new_value <- result.try(ffi_update_counter(table.ets, key, amount))
   case table.write_mode {
     shelf.WriteThrough ->
-      case internal.dets_insert(table.dets, #(key, new_value)) {
+      case internal.dets_insert(table.ets, table.dets, #(key, new_value)) {
         Ok(Nil) -> Ok(new_value)
         Error(e) -> {
           // Undo ETS change to maintain consistency

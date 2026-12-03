@@ -21,11 +21,22 @@ deps:
 
 # Build project (Erlang target)
 build:
+    rm -f priv/shelf.cdx.json
     gleam build
+    just sbom
 
 # Build with warnings as errors
 build-strict:
+    rm -f priv/shelf.cdx.json
     gleam build --warnings-as-errors
+    just sbom
+
+# Generate a reproducible CycloneDX SBOM for the locked Shelf dependencies
+sbom:
+    rm -f priv/shelf.cdx.json
+    gleam deps download
+    mkdir -p priv
+    SOURCE_DATE_EPOCH=0 licence_audit sbom --reproducible --output=priv/shelf.cdx.json
 
 # === TESTING ===
 
@@ -33,7 +44,19 @@ build-strict:
 test:
     gleam test
 
+# Check SBOM reproducibility, locked dependency coverage, and Hex package bytes
+test-sbom: sbom
+    SOURCE_DATE_EPOCH=0 licence_audit sbom --reproducible --output=build/shelf-check.cdx.json
+    cmp priv/shelf.cdx.json build/shelf-check.cdx.json
+    rm build/shelf-check.cdx.json
+    gleam export hex-tarball
+    python3 test/sbom_test.py
+
 # === CODE QUALITY ===
+
+# Check dependency licences and known vulnerabilities
+audit-check:
+    licence_audit check --vulns
 
 # Format source code
 format:
@@ -52,6 +75,14 @@ check:
 # Build documentation
 docs:
     gleam docs build
+
+# Build the static documentation website
+build-site:
+    cd website && pnpm build:site
+
+# Deploy a fresh website build to Cloudflare Workers
+deploy-site: build-site
+    cd website && pnpm deploy
 
 # === CHANGELOG ===
 
@@ -72,6 +103,7 @@ changelog:
 
 # Remove build artifacts
 clean:
+    rm -f priv/shelf.cdx.json
     rm -rf build
 
 # === EXAMPLES ===
@@ -87,7 +119,7 @@ build-examples:
 # === CI ===
 
 # Run all CI checks (format, check, test, build)
-ci: format-check check test build-strict check-examples
+ci: audit-check format-check check test build-strict test-sbom check-examples
 
 # Alias for PR checks
 alias pr := ci
