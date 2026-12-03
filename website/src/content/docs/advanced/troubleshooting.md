@@ -60,8 +60,10 @@ To minimise data loss across crashes:
 
 - In **WriteBack** mode, save() is the explicit persistence call —
   schedule it (timer, after every N writes, at clean shutdown).
-- In **WriteThrough** mode, each successful write updates DETS, but DETS
-  can buffer writes in memory. Call `sync()` after critical writes.
+- In **WriteThrough** mode, successful writes have reached DETS. Counters
+  update ETS first: a reader can see an increment that is later rolled
+  back if DETS fails. DETS can buffer writes; call `sync()` after critical
+  writes.
   A VM crash can lose buffered writes, and Shelf does not guarantee full
   durability across OS crash or power loss. There is no fixed delay
   guarantee for writes to reach physical storage.

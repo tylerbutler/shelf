@@ -25,7 +25,7 @@ choose when you open the table:
 
 - **WriteBack**, the default: update ETS and call `save()` to snapshot the
   changes to DETS.
-- **WriteThrough**: update DETS first, then ETS, on each write.
+- **WriteThrough**: update both stores on each write. Counters update ETS first.
 
 WriteThrough sends changes to DETS before returning, but DETS can buffer
 them in memory. `sync()` flushes that buffer to the file. Neither mode

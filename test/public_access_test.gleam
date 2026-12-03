@@ -2,6 +2,7 @@ import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/int
 import gleam/list
+import gleam/order
 import gleam/result
 import gleam/string
 import shelf
@@ -20,9 +21,6 @@ fn with_read_only(table: set.PersistentSet(k, v), fun: fn() -> a) -> a
 @external(erlang, "public_access_test_ffi", "assert_waits")
 fn assert_waits(table: set.PersistentSet(k, v), fun: fn() -> a) -> a
 
-@external(erlang, "public_access_test_ffi", "assert_bypasses")
-fn assert_bypasses(table: set.PersistentSet(k, v), fun: fn() -> a) -> a
-
 @external(erlang, "public_access_test_ffi", "after_writer_exit")
 fn after_writer_exit(table: set.PersistentSet(k, v), fun: fn() -> a) -> a
 
@@ -38,6 +36,49 @@ fn counter_in_other_process(
 
 @external(erlang, "public_access_test_ffi", "assert_gate_held")
 fn assert_gate_held(table: set.PersistentSet(k, v)) -> Nil
+
+@external(erlang, "public_access_test_ffi", "legacy_handle")
+fn released_set(
+  table: set.PersistentSet(k, v),
+  mode: shelf.WriteMode,
+) -> set.PersistentSet(k, v)
+
+@external(erlang, "public_access_test_ffi", "legacy_handle")
+fn released_bag(
+  table: bag.PersistentBag(k, v),
+  mode: shelf.WriteMode,
+) -> bag.PersistentBag(k, v)
+
+@external(erlang, "public_access_test_ffi", "legacy_handle")
+fn released_duplicate_bag(
+  table: duplicate_bag.PersistentDuplicateBag(k, v),
+  mode: shelf.WriteMode,
+) -> duplicate_bag.PersistentDuplicateBag(k, v)
+
+pub fn live_upgrade_preserves_released_table_handles_test() -> Nil {
+  use directory <- storage_safety_test.with_directory()
+  use mode <- list.each([shelf.WriteBack, shelf.WriteThrough])
+  let config = fn(file) {
+    shelf.config("upgrade", file, directory) |> shelf.write_mode(mode)
+  }
+  let assert Ok(table) =
+    set.open_config(config("set"), decode.string, decode.int)
+  let table = released_set(table, mode)
+  let assert Ok(Nil) = set.insert(table, "key", 1)
+  let assert Ok(Nil) = set.close(table)
+
+  let assert Ok(table) =
+    bag.open_config(config("bag"), decode.string, decode.int)
+  let table = released_bag(table, mode)
+  let assert Ok(Nil) = bag.insert(table, "key", 1)
+  let assert Ok(Nil) = bag.close(table)
+
+  let assert Ok(table) =
+    duplicate_bag.open_config(config("duplicates"), decode.string, decode.int)
+  let table = released_duplicate_bag(table, mode)
+  let assert Ok(Nil) = duplicate_bag.insert(table, "key", 1)
+  assert duplicate_bag.close(table) == Ok(Nil)
+}
 
 fn configurations(
   fun: fn(String, shelf.Config, shelf.WriteMode) -> Nil,
@@ -62,15 +103,29 @@ fn verify_set(
   mode: shelf.WriteMode,
   expected: List(#(String, Int)),
 ) -> Nil {
-  let assert Ok(entries) = set.to_list(table)
-  assert list.sort(entries, fn(a, b) { string.compare(a.0, b.0) })
-    == list.sort(expected, fn(a, b) { string.compare(a.0, b.0) })
+  verify_entries(table, mode, set.to_list, set.reload, expected)
+}
+
+fn verify_entries(
+  table: table,
+  mode: shelf.WriteMode,
+  read: fn(table) -> Result(List(#(String, Int)), shelf.ShelfError),
+  reload: fn(table) -> Result(Nil, shelf.ShelfError),
+  expected: List(#(String, Int)),
+) -> Nil {
+  let compare = fn(a: #(String, Int), b: #(String, Int)) {
+    string.compare(a.0, b.0) |> order.break_tie(int.compare(a.1, b.1))
+  }
+  let expected = list.sort(expected, compare)
+  let check = fn() {
+    let assert Ok(entries) = read(table)
+    assert list.sort(entries, compare) == expected
+  }
+  check()
   case mode {
     shelf.WriteThrough -> {
-      let assert Ok(Nil) = set.reload(table)
-      let assert Ok(persisted) = set.to_list(table)
-      assert list.sort(persisted, fn(a, b) { string.compare(a.0, b.0) })
-        == list.sort(expected, fn(a, b) { string.compare(a.0, b.0) })
+      let assert Ok(Nil) = reload(table)
+      check()
     }
     shelf.WriteBack -> Nil
   }
@@ -109,36 +164,21 @@ pub fn public_set_mutations_work_from_other_processes_test() -> Nil {
 pub fn public_bag_mutations_preserve_distinct_values_test() -> Nil {
   use _directory, config, mode <- configurations()
   let assert Ok(table) = bag.open_config(config, decode.string, decode.int)
+  let verify = verify_entries(table, mode, bag.to_list, bag.reload, _)
   assert in_other_process(fn() { bag.insert(table, "key", 1) }) == Ok(Nil)
+  verify([#("key", 1)])
   assert in_other_process(fn() {
       bag.insert_list(table, [#("key", 1), #("key", 2), #("other", 3)])
     })
     == Ok(Nil)
-  case mode {
-    shelf.WriteThrough -> {
-      assert bag.reload(table) == Ok(Nil)
-    }
-    shelf.WriteBack -> Nil
-  }
-  assert bag.size(table) == Ok(3)
+  verify([#("key", 1), #("key", 2), #("other", 3)])
   assert in_other_process(fn() { bag.delete_object(table, "key", 1) })
     == Ok(Nil)
+  verify([#("key", 2), #("other", 3)])
   assert in_other_process(fn() { bag.delete_key(table, "other") }) == Ok(Nil)
-  case mode {
-    shelf.WriteThrough -> {
-      assert bag.reload(table) == Ok(Nil)
-    }
-    shelf.WriteBack -> Nil
-  }
-  assert bag.lookup(table, "key") == Ok([2])
+  verify([#("key", 2)])
   assert in_other_process(fn() { bag.delete_all(table) }) == Ok(Nil)
-  case mode {
-    shelf.WriteThrough -> {
-      assert bag.reload(table) == Ok(Nil)
-    }
-    shelf.WriteBack -> Nil
-  }
-  assert bag.size(table) == Ok(0)
+  verify([])
   let assert Ok(Nil) = bag.close(table)
   Nil
 }
@@ -147,8 +187,16 @@ pub fn public_duplicate_bag_mutations_preserve_duplicates_test() -> Nil {
   use _directory, config, mode <- configurations()
   let assert Ok(table) =
     duplicate_bag.open_config(config, decode.string, decode.int)
+  let verify = verify_entries(
+    table,
+    mode,
+    duplicate_bag.to_list,
+    duplicate_bag.reload,
+    _,
+  )
   assert in_other_process(fn() { duplicate_bag.insert(table, "key", 1) })
     == Ok(Nil)
+  verify([#("key", 1)])
   assert in_other_process(fn() {
       duplicate_bag.insert_list(table, [
         #("key", 1),
@@ -157,32 +205,15 @@ pub fn public_duplicate_bag_mutations_preserve_duplicates_test() -> Nil {
       ])
     })
     == Ok(Nil)
-  case mode {
-    shelf.WriteThrough -> {
-      assert duplicate_bag.reload(table) == Ok(Nil)
-    }
-    shelf.WriteBack -> Nil
-  }
-  assert duplicate_bag.size(table) == Ok(4)
+  verify([#("key", 1), #("key", 1), #("key", 2), #("other", 3)])
   assert in_other_process(fn() { duplicate_bag.delete_object(table, "key", 1) })
     == Ok(Nil)
+  verify([#("key", 2), #("other", 3)])
   assert in_other_process(fn() { duplicate_bag.delete_key(table, "other") })
     == Ok(Nil)
-  case mode {
-    shelf.WriteThrough -> {
-      assert duplicate_bag.reload(table) == Ok(Nil)
-    }
-    shelf.WriteBack -> Nil
-  }
-  assert duplicate_bag.lookup(table, "key") == Ok([2])
+  verify([#("key", 2)])
   assert in_other_process(fn() { duplicate_bag.delete_all(table) }) == Ok(Nil)
-  case mode {
-    shelf.WriteThrough -> {
-      assert duplicate_bag.reload(table) == Ok(Nil)
-    }
-    shelf.WriteBack -> Nil
-  }
-  assert duplicate_bag.size(table) == Ok(0)
+  verify([])
   let assert Ok(Nil) = duplicate_bag.close(table)
   Nil
 }
@@ -386,31 +417,6 @@ pub fn serialized_mutations_and_lifecycle_share_a_recoverable_gate_test() -> Nil
   assert assert_waits(table, fn() { set.close(table) }) == Ok(Nil)
 }
 
-pub fn caller_managed_and_write_back_bypass_the_gate_test() -> Nil {
-  use directory <- storage_safety_test.with_directory()
-  [shelf.WriteBack, shelf.WriteThrough]
-  |> list.each(fn(mode) {
-    let config =
-      shelf.config("bypass", "bypass.dets", base_directory: directory)
-      |> shelf.access_mode(shelf.Public)
-      |> shelf.write_mode(mode)
-      |> shelf.write_through_concurrency(shelf.CallerManaged)
-    let assert Ok(table) = set.open_config(config, decode.string, decode.int)
-    assert assert_bypasses(table, fn() { set.insert(table, "key", 1) })
-      == Ok(Nil)
-    assert assert_bypasses(table, fn() { set.sync(table) }) == Ok(Nil)
-    let assert Ok(Nil) = set.close(table)
-    Nil
-  })
-  let config =
-    shelf.config("write_back", "serialized_wb.dets", base_directory: directory)
-    |> shelf.access_mode(shelf.Public)
-  let assert Ok(table) = set.open_config(config, decode.string, decode.int)
-  assert assert_bypasses(table, fn() { set.insert(table, "key", 1) }) == Ok(Nil)
-  let assert Ok(Nil) = set.close(table)
-  Nil
-}
-
 pub fn public_non_owner_counter_data_errors_are_not_ownership_errors_test() -> Nil {
   use _directory, config, _mode <- configurations()
   let assert Ok(table) = set.open_config(config, decode.string, decode.string)
@@ -424,7 +430,7 @@ pub fn public_non_owner_counter_data_errors_are_not_ownership_errors_test() -> N
   assert counter_in_other_process(table, "key", 1) == Error(shelf.TableClosed)
 }
 
-pub fn nested_sync_from_reload_decoder_keeps_the_outer_gate_test() -> Nil {
+pub fn serialized_reload_decoder_can_sync_but_cannot_modify_its_table_test() -> Nil {
   use directory <- storage_safety_test.with_directory()
   let handles: process.Subject(set.PersistentSet(String, Int)) =
     process.new_subject()
@@ -433,6 +439,10 @@ pub fn nested_sync_from_reload_decoder_keeps_the_outer_gate_test() -> Nil {
       let assert Ok(table) = process.receive(handles, 0)
       assert set.sync(table) == Ok(Nil)
       assert_gate_held(table)
+      let assert Error(shelf.ErlangError(_)) = set.insert(table, "key", 2)
+      let assert Error(shelf.ErlangError(_)) = set.save(table)
+      let assert Error(shelf.ErlangError(_)) = set.close(table)
+      let assert Error(shelf.ErlangError(_)) = set.reload(table)
       value
     })
   let config =
@@ -443,6 +453,9 @@ pub fn nested_sync_from_reload_decoder_keeps_the_outer_gate_test() -> Nil {
   let assert Ok(Nil) = set.insert(table, "key", 1)
   process.send(handles, table)
   let assert Ok(Nil) = set.reload(table)
+  assert set.lookup(table, "key") == Ok(1)
+  process.send(handles, table)
+  assert set.reload(table) == Ok(Nil)
   assert set.lookup(table, "key") == Ok(1)
   assert in_other_process(fn() { set.insert(table, "key", 2) }) == Ok(Nil)
   let assert Ok(Nil) = set.close(table)

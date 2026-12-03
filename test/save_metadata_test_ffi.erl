@@ -4,7 +4,7 @@
          prepare_group_failure/2, assert_closed/1]).
 
 %% Never save during assertion-failure cleanup, which could hide evidence.
-with_handle({persistent_set, Ets, Dets, Guardian, _, _, _}, Fun) ->
+with_handle({persistent_set, Ets, Dets, Guardian, _, _}, Fun) ->
     GuardianMonitor = monitor(process, Guardian),
     try Fun()
     after
@@ -35,7 +35,7 @@ await_shutdown(Monitor) ->
         error(fixture_shutdown_timeout)
     end.
 
-assert_closed({persistent_set, Ets, Dets, Guardian, _, _, _}) ->
+assert_closed({persistent_set, Ets, Dets, Guardian, _, _}) ->
     undefined = ets:info(Ets),
     undefined = dets:info(Dets),
     false = is_process_alive(Guardian),

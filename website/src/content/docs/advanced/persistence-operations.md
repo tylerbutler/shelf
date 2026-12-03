@@ -44,9 +44,9 @@ let assert Ok(Nil) = set.save(table)
 - At application shutdown
 - After critical data changes
 
-In WriteThrough mode, each successful write updates DETS, so you do not need
-a full snapshot after every change. DETS can buffer writes; call `sync()`
-after critical writes.
+In WriteThrough mode, each successful write has reached DETS, so you do not
+need a full snapshot after every change. DETS can buffer writes; call
+`sync()` after critical writes.
 
 For exactly which on-disk layer this call advances data past, and what
 guarantees it gives across crashes, see [Durability story](#durability-story).

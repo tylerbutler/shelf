@@ -56,7 +56,7 @@ it in a separate application run.
 
 Use **WriteBack**, the default, to save batches of changes. Unsaved changes
 are lost if the owner exits. Use **WriteThrough** to send each change to DETS
-before updating ETS, without taking a full snapshot.
+before the write returns, without taking a full snapshot.
 
 DETS can buffer writes in memory. `sync()` flushes pending writes and
 synchronizes dirty file data, but Shelf does not guarantee full durability

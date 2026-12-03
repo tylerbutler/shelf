@@ -27,18 +27,18 @@ identity_reserved(Path) ->
     {ok, Info} = file:read_file_info(Path),
     ets:member(shelf_dets_registry, identity(Info)).
 
-identity_count({persistent_set, _, Name, _, _, _, _}) ->
+identity_count({persistent_set, _, Name, _, _, _}) ->
     length([Key || {{file_identity, _, _, _} = Key, _} <-
         ets:match_object(shelf_dets_registry, {'_', Name})]).
 
-close_native({persistent_set, _, Dets, _, _, _, _}) ->
+close_native({persistent_set, _, Dets, _, _, _}) ->
     ok = dets:close(Dets),
     nil.
 
 %% A failed read-only delete latches a native write error which close returns.
 %% Save's existing recovery reopens the original successfully, so this is a
 %% retryable failure, not a terminal handle or a failed rename.
-with_original_close_failure({persistent_set, _, Dets, _, _, _, _}, Fun) ->
+with_original_close_failure({persistent_set, _, Dets, _, _, _}, Fun) ->
     Path = dets:info(Dets, filename),
     ok = dets:close(Dets),
     {ok, Dets} = dets:open_file(Dets, [{file, Path}, {access, read}]),

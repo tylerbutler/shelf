@@ -5,10 +5,7 @@
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode.{type Decoder}
 import gleam/result
-import shelf.{
-  type AccessMode, type Config, type ShelfError, type WriteMode,
-  type WriteThroughConcurrency,
-}
+import shelf.{type AccessMode, type Config, type ShelfError}
 
 /// Raw ETS table reference (Erlang tid).
 @internal
@@ -22,6 +19,25 @@ pub type DetsReference
 /// this lifetime's path reservation.
 @internal
 pub type GuardianReference
+
+/// The first two constructors preserve the write-mode atoms in live handles
+/// opened by older releases. Only coordinated tables need an extra process.
+@internal
+pub type WriteStrategy {
+  WriteBack
+  WriteThrough
+  SerializedWriteThrough(WriteGate)
+}
+
+@internal
+pub type WriteGate
+
+@internal
+pub type GateOperation {
+  Write
+  Lifecycle
+  Sync
+}
 
 /// Native ETS/DETS kinds, represented by the atoms set, bag, duplicate_bag.
 @internal
@@ -82,13 +98,18 @@ pub fn generic_open(
   key_decoder: Decoder(k),
   value_decoder: Decoder(v),
 ) -> Result(
-  #(EtsReference, DetsReference, GuardianReference, WriteMode, Decoder(#(k, v))),
+  #(
+    EtsReference,
+    DetsReference,
+    GuardianReference,
+    WriteStrategy,
+    Decoder(#(k, v)),
+  ),
   ShelfError,
 ) {
   let name = shelf.get_name(config)
   let path = shelf.get_path(config)
   let base_directory = shelf.get_base_directory(config)
-  let write_mode = shelf.get_write_mode(config)
   use resolved_path <- result.try(shelf.validate_path(path, base_directory))
   use references <- result.try(ffi_open_no_load(
     name,
@@ -100,12 +121,34 @@ pub fn generic_open(
   let dets = references.1
   let guardian = references.2
   let entry_decoder = build_entry_decoder(key_decoder, value_decoder)
-  case stream_validate_and_load(ets, dets, entry_decoder) {
-    Ok(Nil) -> Ok(#(ets, dets, guardian, write_mode, entry_decoder))
+  let opened = {
+    use Nil <- result.try(stream_validate_and_load(ets, dets, entry_decoder))
+    write_strategy(config, guardian)
+  }
+  case opened {
+    Ok(strategy) -> Ok(#(ets, dets, guardian, strategy, entry_decoder))
     Error(e) -> {
       let _ = cleanup(ets, dets, guardian)
       Error(e)
     }
+  }
+}
+
+fn write_strategy(
+  config: Config,
+  guardian: GuardianReference,
+) -> Result(WriteStrategy, ShelfError) {
+  case
+    shelf.get_write_mode(config),
+    shelf.get_access_mode(config),
+    shelf.get_write_through_concurrency(config)
+  {
+    shelf.WriteBack, _, _ -> Ok(WriteBack)
+    shelf.WriteThrough, shelf.Public, shelf.Serialized ->
+      new_write_gate(guardian) |> result.map(SerializedWriteThrough)
+    shelf.WriteThrough, shelf.Protected, _
+    | shelf.WriteThrough, shelf.Public, shelf.CallerManaged
+    -> Ok(WriteThrough)
   }
 }
 
@@ -116,18 +159,17 @@ pub fn generic_open(
 pub fn generic_insert(
   ets: EtsReference,
   dets: DetsReference,
-  write_mode: WriteMode,
-  concurrency: WriteThroughConcurrency,
+  strategy: WriteStrategy,
   key: k,
   value: v,
 ) -> Result(Nil, ShelfError) {
-  use <- with_write_access(ets, write_mode, concurrency)
-  case write_mode {
-    shelf.WriteThrough -> {
+  case strategy {
+    WriteBack -> insert(ets, dets, #(key, value))
+    WriteThrough | SerializedWriteThrough(_) -> {
+      use <- with_access(ets, strategy, Write)
       use _ <- result.try(dets_insert(ets, dets, #(key, value)))
       insert(ets, dets, #(key, value))
     }
-    shelf.WriteBack -> insert(ets, dets, #(key, value))
   }
 }
 
@@ -136,17 +178,16 @@ pub fn generic_insert(
 pub fn generic_insert_list(
   ets: EtsReference,
   dets: DetsReference,
-  write_mode: WriteMode,
-  concurrency: WriteThroughConcurrency,
+  strategy: WriteStrategy,
   entries: List(#(k, v)),
 ) -> Result(Nil, ShelfError) {
-  use <- with_write_access(ets, write_mode, concurrency)
-  case write_mode {
-    shelf.WriteThrough -> {
+  case strategy {
+    WriteBack -> insert_list(ets, dets, entries)
+    WriteThrough | SerializedWriteThrough(_) -> {
+      use <- with_access(ets, strategy, Write)
       use _ <- result.try(dets_insert_list(ets, dets, entries))
       insert_list(ets, dets, entries)
     }
-    shelf.WriteBack -> insert_list(ets, dets, entries)
   }
 }
 
@@ -155,17 +196,16 @@ pub fn generic_insert_list(
 pub fn generic_delete_key(
   ets: EtsReference,
   dets: DetsReference,
-  write_mode: WriteMode,
-  concurrency: WriteThroughConcurrency,
+  strategy: WriteStrategy,
   key: k,
 ) -> Result(Nil, ShelfError) {
-  use <- with_write_access(ets, write_mode, concurrency)
-  case write_mode {
-    shelf.WriteThrough -> {
+  case strategy {
+    WriteBack -> delete_key(ets, key)
+    WriteThrough | SerializedWriteThrough(_) -> {
+      use <- with_access(ets, strategy, Write)
       use _ <- result.try(dets_delete_key(ets, dets, key))
       delete_key(ets, key)
     }
-    shelf.WriteBack -> delete_key(ets, key)
   }
 }
 
@@ -174,18 +214,17 @@ pub fn generic_delete_key(
 pub fn generic_delete_object(
   ets: EtsReference,
   dets: DetsReference,
-  write_mode: WriteMode,
-  concurrency: WriteThroughConcurrency,
+  strategy: WriteStrategy,
   key: k,
   value: v,
 ) -> Result(Nil, ShelfError) {
-  use <- with_write_access(ets, write_mode, concurrency)
-  case write_mode {
-    shelf.WriteThrough -> {
+  case strategy {
+    WriteBack -> delete_object(ets, key, value)
+    WriteThrough | SerializedWriteThrough(_) -> {
+      use <- with_access(ets, strategy, Write)
       use _ <- result.try(dets_delete_object(ets, dets, key, value))
       delete_object(ets, key, value)
     }
-    shelf.WriteBack -> delete_object(ets, key, value)
   }
 }
 
@@ -194,16 +233,15 @@ pub fn generic_delete_object(
 pub fn generic_delete_all(
   ets: EtsReference,
   dets: DetsReference,
-  write_mode: WriteMode,
-  concurrency: WriteThroughConcurrency,
+  strategy: WriteStrategy,
 ) -> Result(Nil, ShelfError) {
-  use <- with_write_access(ets, write_mode, concurrency)
-  case write_mode {
-    shelf.WriteThrough -> {
+  case strategy {
+    WriteBack -> delete_all(ets)
+    WriteThrough | SerializedWriteThrough(_) -> {
+      use <- with_access(ets, strategy, Write)
       use _ <- result.try(dets_delete_all(ets, dets))
       delete_all(ets)
     }
-    shelf.WriteBack -> delete_all(ets)
   }
 }
 
@@ -296,23 +334,29 @@ fn ffi_open_no_load(
   access_mode: AccessMode,
 ) -> Result(#(EtsReference, DetsReference, GuardianReference), ShelfError)
 
-@external(erlang, "shelf_ffi", "with_write_access")
-@internal
-pub fn with_write_access(
+@external(erlang, "shelf_ffi", "new_write_gate")
+fn new_write_gate(guardian: GuardianReference) -> Result(WriteGate, ShelfError)
+
+@external(erlang, "shelf_ffi", "with_write_gate")
+fn with_write_gate(
   ets: EtsReference,
-  write_mode: WriteMode,
-  concurrency: WriteThroughConcurrency,
+  gate: WriteGate,
+  operation: GateOperation,
   fun: fn() -> Result(a, ShelfError),
 ) -> Result(a, ShelfError)
 
-@external(erlang, "shelf_ffi", "with_lifecycle_access")
 @internal
-pub fn with_lifecycle_access(
+pub fn with_access(
   ets: EtsReference,
-  write_mode: WriteMode,
-  concurrency: WriteThroughConcurrency,
+  strategy: WriteStrategy,
+  operation: GateOperation,
   fun: fn() -> Result(a, ShelfError),
-) -> Result(a, ShelfError)
+) -> Result(a, ShelfError) {
+  case strategy {
+    SerializedWriteThrough(gate) -> with_write_gate(ets, gate, operation, fun)
+    WriteBack | WriteThrough -> fun()
+  }
+}
 
 @external(erlang, "shelf_ffi", "cleanup")
 @internal
@@ -395,9 +439,9 @@ pub fn sync_dets(
 
 // ── Targeted DETS operations (for WriteThrough mode) ────────────────────
 
-@external(erlang, "shelf_ffi", "validate_owner")
+@external(erlang, "shelf_ffi", "validate_write_access")
 @internal
-pub fn validate_owner(ets: EtsReference) -> Result(Nil, ShelfError)
+pub fn validate_write_access(ets: EtsReference) -> Result(Nil, ShelfError)
 
 @external(erlang, "shelf_ffi", "dets_insert")
 @internal
