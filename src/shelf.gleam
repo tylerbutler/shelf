@@ -158,8 +158,8 @@ pub type WriteMode {
   WriteBack
   /// Every write goes to both ETS and DETS immediately.
   ///
-  /// Slower writes but no data loss between saves. Reads are still
-  /// fast (always from ETS).
+  /// A successful write has reached DETS, which can still buffer it.
+  /// Counters update ETS first and roll back if DETS fails.
   WriteThrough
 }
 
@@ -179,9 +179,10 @@ pub type AccessMode {
 pub type WriteThroughConcurrency {
   /// Serialize complete writes and owner lifecycle operations per table
   /// (default). This prevents concurrent writers from updating ETS and DETS
-  /// in different orders, at the cost of lock overhead.
+  /// in different orders. Readers do not join the queue.
+  /// Reload decoders must not modify the table or wait on another writer.
   Serialized
-  /// Skip Shelf's lock. The application must serialize mutations and
+  /// Skip Shelf's queue. The application must serialize mutations and
   /// lifecycle operations, or ETS and DETS can disagree. Native ETS atomicity
   /// alone does not protect compound WriteThrough operations.
   CallerManaged

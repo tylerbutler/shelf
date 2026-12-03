@@ -7,7 +7,7 @@ Persistent ETS tables backed by DETS for Gleam on the BEAM.
 
 Shelf combines in-memory ETS tables with DETS files through a type-safe Gleam API.
 Reads use ETS. By default, you save changes with `save()` or on successful close;
-WriteThrough sends each change to DETS before updating ETS. When you reopen a
+WriteThrough updates both stores before returning success. When you reopen a
 table, your decoders validate the saved data before loading it into memory.
 
 Use Shelf for local persistence when your data fits in memory and each DETS file
@@ -188,7 +188,7 @@ Reads always use ETS. The write mode decides when a change also reaches DETS:
 | Write Mode | Behavior | Use Case |
 |-----------|----------|----------|
 | `WriteBack` (default) | ETS only; call `save()` to persist | High-throughput, periodic snapshots |
-| `WriteThrough` | DETS first, then ETS on every write | Persist each change without a full snapshot |
+| `WriteThrough` | Both stores on each write; counters update ETS first | Persist each change without a full snapshot |
 
 ### WriteBack (default)
 
@@ -217,8 +217,8 @@ periodic timer, every N writes, or clean shutdown.
 
 ### WriteThrough
 
-Writes go to DETS before ETS, except counters, which increment ETS first and
-roll back on a DETS failure:
+Writes go to DETS before ETS, except counters, which increment ETS first.
+A reader can see an increment that is later rolled back if DETS fails.
 
 ```gleam
 let config =
@@ -347,9 +347,13 @@ let assert Ok(table) = set.open_config(config, decode.string, decode.int)
 ```
 
 Public WriteThrough serializes complete mutations per table by default.
-Owner lifecycle calls (`save`, `reload`, `sync`, `close`) use the same lock,
+Owner lifecycle calls (`save`, `reload`, `sync`, `close`) use the same queue,
 but remain owner-only; other processes get `Error(NotOwner)`.
 Reads remain direct ETS reads.
+
+Tables opened with Shelf 1.1.4 stay Protected and keep working after a live
+upgrade. To switch one to Public, have the owner close it, reopen it with a
+new config, and give callers the new handle.
 
 To supply your own coordination, select
 `shelf.write_through_concurrency(shelf.CallerManaged)`. Your application must
@@ -365,8 +369,9 @@ the table and unsaved data is lost, but the DETS file stays, and the next
 Serialization orders Shelf operations; it does not make paired ETS/DETS
 writes crash-atomic. If a writer exits between the two updates, they can
 disagree; after stopping writers, the owner can reload from DETS.
-Readers can still see partial multi-key changes or reloads. If readers must
-never see partial updates, coordinate their reads through the owner as well.
+Readers can still see partial multi-key changes or reloads. If a reader needs
+a consistent view, send both the read and the **whole** multi-key update
+through one process, or use one application lock for both.
 
 The website covers the details at
 [Process Ownership](https://shelf.tylerbutler.com/advanced/limitations/#process-ownership).

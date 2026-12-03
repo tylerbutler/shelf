@@ -82,13 +82,20 @@ let config =
 
 Open it with `set.open_config`, `bag.open_config`, or
 `duplicate_bag.open_config`. Public WriteThrough uses `Serialized`
-coordination by default: a per-table lock covers each complete mutation,
-including `insert_new` checks and counter persistence or rollback. Owner
-save, reload, sync, and close use the same lock, but remain owner-only.
-Reads stay direct and can see partial multi-key changes or reloads.
+coordination by default: a local queue admits one complete mutation at a
+time, including `insert_new` checks and counter persistence or rollback.
+Owner save, reload, sync, and close use the same queue. Readers do not
+wait: they can see a counter increment before rollback, or part of a
+multi-key update or reload. If a read needs a consistent view, route it
+and the entire update through the same process or application lock.
+
+A reload holds its place in the queue while it runs your decoders. A decoder
+can read or sync the table, but trying to write, save, reload, or close the
+same table returns `Error(ErlangError(...))`. Do not wait for a worker that
+needs the queue: it cannot proceed until the decoder returns.
 
 If your application already coordinates all mutations and lifecycle calls,
-you can skip this lock:
+you can skip this queue:
 
 ```gleam
 let config =

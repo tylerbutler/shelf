@@ -47,9 +47,8 @@ pub opaque type PersistentSet(k, v) {
     ets: EtsReference,
     dets: DetsReference,
     guardian: GuardianReference,
-    write_mode: shelf.WriteMode,
+    strategy: internal.WriteStrategy,
     entry_decoder: Decoder(#(k, v)),
-    concurrency: shelf.WriteThroughConcurrency,
   )
 }
 
@@ -95,9 +94,8 @@ pub fn open_config(
     ets: result.0,
     dets: result.1,
     guardian: result.2,
-    write_mode: result.3,
+    strategy: result.3,
     entry_decoder: result.4,
-    concurrency: shelf.get_write_through_concurrency(config),
   ))
 }
 
@@ -136,11 +134,7 @@ pub fn open(
 /// operations on the handle return `Error(TableClosed)`.
 ///
 pub fn close(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
-  use <- internal.with_lifecycle_access(
-    table.ets,
-    table.write_mode,
-    table.concurrency,
-  )
+  use <- internal.with_access(table.ets, table.strategy, internal.Lifecycle)
   internal.close(table.ets, table.dets, table.guardian)
 }
 
@@ -281,14 +275,7 @@ pub fn insert(
   key key: k,
   value value: v,
 ) -> Result(Nil, ShelfError) {
-  internal.generic_insert(
-    table.ets,
-    table.dets,
-    table.write_mode,
-    table.concurrency,
-    key,
-    value,
-  )
+  internal.generic_insert(table.ets, table.dets, table.strategy, key, value)
 }
 
 /// Insert multiple key-value pairs at once.
@@ -297,13 +284,7 @@ pub fn insert_list(
   into table: PersistentSet(k, v),
   entries entries: List(#(k, v)),
 ) -> Result(Nil, ShelfError) {
-  internal.generic_insert_list(
-    table.ets,
-    table.dets,
-    table.write_mode,
-    table.concurrency,
-    entries,
-  )
+  internal.generic_insert_list(table.ets, table.dets, table.strategy, entries)
 }
 
 /// Insert a key-value pair only if the key does not already exist.
@@ -319,19 +300,15 @@ pub fn insert_new(
   key key: k,
   value value: v,
 ) -> Result(Nil, ShelfError) {
-  use <- internal.with_write_access(
-    table.ets,
-    table.write_mode,
-    table.concurrency,
-  )
-  case table.write_mode {
-    shelf.WriteThrough -> {
-      // Check uniqueness in ETS first
+  case table.strategy {
+    internal.WriteBack -> ffi_insert_new(table.ets, table.dets, #(key, value))
+    internal.WriteThrough | internal.SerializedWriteThrough(_) -> {
+      use <- internal.with_access(table.ets, table.strategy, internal.Write)
+      use Nil <- result.try(internal.validate_write_access(table.ets))
       use exists <- result.try(internal.member(table.ets, key))
       case exists {
         True -> Error(shelf.KeyAlreadyPresent)
         False -> {
-          // DETS first, then ETS
           use _ <- result.try(
             internal.dets_insert(table.ets, table.dets, #(key, value)),
           )
@@ -339,7 +316,6 @@ pub fn insert_new(
         }
       }
     }
-    shelf.WriteBack -> ffi_insert_new(table.ets, table.dets, #(key, value))
   }
 }
 
@@ -351,13 +327,7 @@ pub fn delete_key(
   from table: PersistentSet(k, v),
   key key: k,
 ) -> Result(Nil, ShelfError) {
-  internal.generic_delete_key(
-    table.ets,
-    table.dets,
-    table.write_mode,
-    table.concurrency,
-    key,
-  )
+  internal.generic_delete_key(table.ets, table.dets, table.strategy, key)
 }
 
 /// Atomic Compare-and-Delete: delete the entry only if both key and value match.
@@ -376,8 +346,7 @@ pub fn delete_object(
   internal.generic_delete_object(
     table.ets,
     table.dets,
-    table.write_mode,
-    table.concurrency,
+    table.strategy,
     key,
     value,
   )
@@ -389,12 +358,7 @@ pub fn delete_object(
 /// is removed. To release the table entirely, use `close`.
 ///
 pub fn delete_all(from table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
-  internal.generic_delete_all(
-    table.ets,
-    table.dets,
-    table.write_mode,
-    table.concurrency,
-  )
+  internal.generic_delete_all(table.ets, table.dets, table.strategy)
 }
 
 // ── Persistence ─────────────────────────────────────────────────────────
@@ -416,11 +380,7 @@ pub fn delete_all(from table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
 /// ```
 ///
 pub fn save(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
-  use <- internal.with_lifecycle_access(
-    table.ets,
-    table.write_mode,
-    table.concurrency,
-  )
+  use <- internal.with_access(table.ets, table.strategy, internal.Lifecycle)
   internal.save(table.ets, table.dets)
 }
 
@@ -433,13 +393,11 @@ pub fn save(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
 ///
 /// Normally used in WriteBack mode. In WriteThrough mode this can also
 /// restore ETS after an interrupted compound write.
+/// On a serialized Public table, a decoder may read or sync the table, but
+/// must not change it or wait for another process to write to it.
 ///
 pub fn reload(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
-  use <- internal.with_lifecycle_access(
-    table.ets,
-    table.write_mode,
-    table.concurrency,
-  )
+  use <- internal.with_access(table.ets, table.strategy, internal.Lifecycle)
   internal.generic_reload(table.ets, table.dets, table.entry_decoder)
 }
 
@@ -452,11 +410,7 @@ pub fn reload(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
 /// for what `sync()` does and does not guarantee.
 ///
 pub fn sync(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
-  use <- internal.with_lifecycle_access(
-    table.ets,
-    table.write_mode,
-    table.concurrency,
-  )
+  use <- internal.with_access(table.ets, table.strategy, internal.Sync)
   internal.sync_dets(table.ets, table.dets)
 }
 
@@ -473,22 +427,19 @@ pub fn sync(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
 /// let assert Ok(3) = set.update_counter(in: table, key: "hits", increment: 2)
 /// ```
 ///
-/// In WriteThrough mode, the ETS atomic increment happens first (only ETS
-/// supports update_counter), then DETS is updated. If the DETS write fails,
-/// the ETS increment is rolled back by applying the negated amount.
+/// In WriteThrough mode, the ETS atomic increment happens first, then DETS
+/// is updated. A reader can see the new value before a failed DETS write
+/// rolls it back.
 pub fn update_counter(
   in table: PersistentSet(k, Int),
   key key: k,
   increment amount: Int,
 ) -> Result(Int, ShelfError) {
-  use <- internal.with_write_access(
-    table.ets,
-    table.write_mode,
-    table.concurrency,
-  )
-  use new_value <- result.try(ffi_update_counter(table.ets, key, amount))
-  case table.write_mode {
-    shelf.WriteThrough ->
+  case table.strategy {
+    internal.WriteBack -> ffi_update_counter(table.ets, key, amount)
+    internal.WriteThrough | internal.SerializedWriteThrough(_) -> {
+      use <- internal.with_access(table.ets, table.strategy, internal.Write)
+      use new_value <- result.try(ffi_update_counter(table.ets, key, amount))
       case internal.dets_insert(table.ets, table.dets, #(key, new_value)) {
         Ok(Nil) -> Ok(new_value)
         Error(e) -> {
@@ -497,7 +448,7 @@ pub fn update_counter(
           Error(e)
         }
       }
-    shelf.WriteBack -> Ok(new_value)
+    }
   }
 }
 
