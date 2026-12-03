@@ -2,7 +2,7 @@
 -include_lib("kernel/include/file.hrl").
 -export([
     open_no_load/3, open_no_load/4,
-    with_write_access/4, with_lifecycle_access/4,
+    new_write_gate/1, with_write_gate/4,
     close/3, cleanup/3,
     insert/3, insert_list/3, insert_new/3,
     lookup_set/2, lookup_bag/2, member/2,
@@ -980,62 +980,55 @@ validate_write_access(Ets) ->
         {error, _} = Error -> Error
     end.
 
-%% Fun is a zero-argument Gleam callback returning Result(a, ShelfError).
-%% Invoke it in the requesting process and preserve both its result and any
-%% exception. Protected and write-back operations never acquire a lock.
-with_write_access(Ets, WriteMode, Concurrency, Fun) ->
-    with_access(Ets, WriteMode, Concurrency, Fun, fun check_write_access/1).
+%% Called only after open and decoder validation succeed. On allocation
+%% failure the opener still owns both tables and can run its usual cleanup.
+new_write_gate(Guardian) ->
+    try shelf_write_gate:start(Guardian) of
+        {ok, Gate} -> {ok, Gate};
+        {error, Reason} -> {error, translate_error(Reason)}
+    catch
+        error:system_limit -> {error, translate_error(system_limit)}
+    end.
 
-with_lifecycle_access(Ets, WriteMode, Concurrency, Fun) ->
-    with_access(Ets, WriteMode, Concurrency, Fun, fun check_owner/1).
-
-with_access(Ets, WriteMode, Concurrency, Fun, Check)
-        when (WriteMode =:= write_back orelse WriteMode =:= write_through),
-             (Concurrency =:= serialized orelse Concurrency =:= caller_managed),
-             is_function(Fun, 0) ->
-    case Check(Ets) of
+with_write_gate(Ets, Gate, Operation, Fun) ->
+    case gate_access(Ets, Operation) of
         {error, _} = Error -> Error;
-        ok when WriteMode =:= write_through, Concurrency =:= serialized ->
-            case ets:info(Ets, protection) of
-                public -> with_access_lock(Ets, Fun, Check);
-                undefined -> {error, table_closed};
-                _ -> Fun()
-            end;
-        ok -> Fun()
+        ok ->
+            case shelf_write_gate:acquire(Gate) of
+                {reply, {granted, Ticket}} ->
+                    try gated_callback(Ets, Gate, Operation, Fun)
+                    after shelf_write_gate:release(Gate, Ticket)
+                    end;
+                {reply, reentrant} when Operation =:= sync ->
+                    gated_callback(Ets, Gate, Operation, Fun);
+                {reply, reentrant} ->
+                    {error, {erlang_error, <<"reentrant mutation of a serialized table">>}};
+                {error, {Reason, Gate}} -> gate_down(Ets, Operation, Reason)
+            end
     end.
 
-with_access_lock(Ets, Fun, Check) ->
-    %% global locks are not reference-counted for the same requester.
-    %% User callbacks (notably reload decoders) can reenter this gate, so
-    %% only the outermost scope may acquire/release it. The marker belongs
-    %% solely to this process and this unnamed table's lifetime.
-    Marker = {?MODULE, write_access_lock, Ets},
-    case get(Marker) of
-        held -> checked_access_callback(Ets, Fun, Check);
-        undefined -> with_outer_access_lock(Ets, Fun, Check, Marker)
+gate_access(Ets, write) -> check_write_access(Ets);
+gate_access(Ets, lifecycle) -> check_owner(Ets);
+gate_access(Ets, sync) -> check_owner(Ets).
+
+gated_callback(Ets, Gate, Operation, Fun) ->
+    %% The owner can close the table, exit, or change protection while this
+    %% caller waits. Never hand a stale grant to a DETS-first callback.
+    case gate_access(Ets, Operation) of
+        {error, _} = Error -> Error;
+        ok ->
+            case is_process_alive(Gate) of
+                true -> Fun();
+                false -> gate_down(Ets, Operation, noproc)
+            end
     end.
 
-with_outer_access_lock(Ets, Fun, Check, Marker) ->
-    %% An unnamed ETS reference is unique to this table lifetime. Both
-    %% lifecycle and mutation wrappers use the same node-local resource.
-    %% OTP monitors the requesting process and releases the lock on death.
-    %% Acquisition waits indefinitely, like native synchronous DETS I/O.
-    Lock = {{shelf_write_access, Ets}, self()},
-    true = global:set_lock(Lock, [node()]),
-    try
-        put(Marker, held),
-        checked_access_callback(Ets, Fun, Check)
-    after
-        erase(Marker),
-        global:del_lock(Lock, [node()])
-    end.
-
-checked_access_callback(Ets, Fun, Check) ->
-    %% Recheck after waiting AND on reentry: a callback may have closed the
-    %% table or changed its protection since the outer scope acquired it.
-    case Check(Ets) of
-        ok -> Fun();
-        {error, _} = Error -> Error
+gate_down(Ets, Operation, Reason) ->
+    %% Normal close deletes ETS and stops the guardian *inside* the
+    %% callback. A queued writer sees TableClosed, not a server exception.
+    case gate_access(Ets, Operation) of
+        {error, _} = Error -> Error;
+        ok -> {error, translate_error({write_gate_down, Reason})}
     end.
 
 %% Atomic save: snapshot ETS to a temp DETS file, then rename over the original.
@@ -1226,23 +1219,26 @@ sync_dets(Ets, Dets) ->
 update_counter(Ets, Key, Increment) ->
     try {ok, ets:update_counter(Ets, Key, Increment)}
     catch
-        error:badarg ->
-            case check_write_access(Ets) of
-                ok -> counter_data_error(Ets, Key);
-                {error, _} = Error -> Error
-            end;
-        _:Reason -> {error, classify_ets_error(Ets, Reason)}
+        error:badarg:Stack -> {error, counter_badarg(Stack)};
+        error:system_limit -> {error, translate_error(system_limit)}
     end.
 
-counter_data_error(Ets, Key) ->
-    try ets:lookup(Ets, Key) of
-        [] -> {error, not_found};
-        _ -> {error, {erlang_error, <<"update_counter failed: value is not an integer">>}}
-    catch
-        %% A public table's owner may exit between the permission check
-        %% and lookup. Do not leak that race as an unhandled badarg.
-        error:badarg -> {error, classify_ets_error(Ets, badarg)}
-    end.
+%% Use the failing BIF's diagnosis. Looking up the key again races with
+%% public writers and can describe a row other than the one that failed.
+counter_badarg([{ets, update_counter, [_, _, Increment], Info} | _]) ->
+    case proplists:get_value(error_info, Info) of
+        #{cause := badkey} -> not_found;
+        #{cause := access} -> not_owner;
+        #{cause := id} -> table_closed;
+        #{cause := position} ->
+            {erlang_error, <<"update_counter failed: counter position is outside the stored tuple">>};
+        #{cause := Cause} -> translate_error({update_counter, Cause});
+        #{module := erl_stdlib_errors} when is_integer(Increment) ->
+            {erlang_error, <<"update_counter failed: value is not an integer">>};
+        _ -> {erlang_error, <<"update_counter failed: badarg">>}
+    end;
+counter_badarg(_) ->
+    {erlang_error, <<"update_counter failed: badarg">>}.
 
 %% ── Targeted DETS operations (for WriteThrough mode) ────────────────────
 
