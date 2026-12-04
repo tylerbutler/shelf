@@ -19,7 +19,8 @@ with_close_recovery_fixture(Fun) ->
     Directory = filename:join("/tmp", "shelf_close_recovery_" ++ os:getpid()
         ++ "_" ++ integer_to_list(erlang:unique_integer([positive, monotonic]))),
     ok = file:make_dir(Directory),
-    Path = filename:join(Directory, "table.dets"),
+    {ok, ResolvedDirectory} = shelf_ffi:validate_path(Directory, <<"/">>),
+    Path = filename:join(binary_to_list(ResolvedDirectory), "table.dets"),
     try
         Fun(list_to_binary(Path))
     after
@@ -37,21 +38,22 @@ remove_fixture_path(Path) ->
 
 %% Observe the exact registered name before inducing a real save failure.
 dets_reference_for_path(Path) ->
-    [{Path, Name}] = ets:lookup(shelf_dets_registry, Path),
+    {ok, Canonical} = shelf_ffi:validate_path(Path, <<"/">>),
+    [{Canonical, Name}] = ets:lookup(shelf_dets_registry, Canonical),
     Name.
 
 dets_is_closed(Name) ->
     dets:info(Name) =:= undefined.
 
 registry_contains_path(Path) ->
-    ets:member(shelf_dets_registry, Path).
+    {ok, Canonical} = shelf_ffi:validate_path(Path, <<"/">>),
+    ets:member(shelf_dets_registry, Canonical).
 
 %% Close the DETS table behind shelf's back to simulate a terminal
 %% external failure.
 simulate_external_dets_close(Path) ->
-    Resolved = filename:absname(binary_to_list(Path)),
-    Normalized = list_to_binary(shelf_ffi:normalize_path(Resolved)),
-    [{Normalized, Name}] = ets:lookup(shelf_dets_registry, Normalized),
+    {ok, Canonical} = shelf_ffi:validate_path(Path, <<"/">>),
+    [{Canonical, Name}] = ets:lookup(shelf_dets_registry, Canonical),
     ok = dets:close(Name),
     nil.
 
