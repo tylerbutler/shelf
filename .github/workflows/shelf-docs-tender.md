@@ -66,6 +66,10 @@ safe-outputs:
     allowed-files:
       - README.md
       - examples/README.md
+      - src/**
+      - test/**
+      - examples/src/**
+      - examples/test/**
       - website/src/content/docs/*.md
       - website/src/content/docs/*.mdx
       - website/src/content/docs/**/*.md
@@ -79,9 +83,11 @@ safe-outputs:
 
 Inspect the local trusted-main checkout at `${{ env.SHELF_DOCS_REVISION }}`. Look for broken internal links, outdated examples, and claims that disagree with the public API or ETS/DETS behavior. Read generated pages only as evidence; edit their source. Check open PRs for the same work and stop rather than duplicate one.
 
-Make one small docs-only fix batch with file-level evidence. Read `PRODUCT.md` and `DESIGN.md` before website documentation work. Keep changes to READMEs and prose documentation, with examples only inside documentation fences. Do not change executable examples, public API documentation in source, dependencies, configuration, workflows, agent instructions, or generated files. Do not add a changelog fragment.
+Make one small docs-only fix batch with file-level evidence. Read `PRODUCT.md` and `DESIGN.md` before website documentation work. Keep changes to READMEs, prose documentation, and comments in existing Gleam or Erlang source files under `src/`, `test/`, `examples/src/`, and `examples/test/`. Source comments include Gleam module documentation (`////`), public API documentation (`///`), ordinary comments (`//`), and Erlang `%` comments. Documentation examples must stay inside comments or documentation fences.
 
-Run the applicable existing validation: `just docs`, `just check-examples`, and `just build-site` for site changes. Do not claim external URL verification without evidence. If checks fail or required evidence is unavailable, report the blocker instead of requesting a PR.
+Source-file edits must change comments only. Do not change executable code, imports, attributes, types, function signatures, string literals, assertions, or example behavior. Do not create, delete, rename, or move source files. Do not change dependencies, configuration, workflows, agent instructions, or generated files. Do not add a changelog fragment. Inspect the final source diff and confirm that all non-comment content is unchanged; include this confirmation and the affected source paths in the PR.
+
+Run the applicable existing validation: `just docs` for library/API documentation changes, `just format-check`, `just check`, and `just test` for source-comment changes, `just check-examples` for example documentation or comment changes, and `just build-site` for site changes. Do not claim external URL verification without evidence. If checks fail or required evidence is unavailable, report the blocker instead of requesting a PR.
 
 Commit the patch on exactly `agent-docs/${{ env.SHELF_DOCS_REVISION }}` and request one `create_pull_request` against `main`. Include the findings addressed, source paths, and actual check results. If no finding justifies a patch or an open PR covers it, use the check-run report without creating an empty PR.
 
