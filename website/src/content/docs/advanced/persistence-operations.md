@@ -190,9 +190,10 @@ Practical guarantees:
 
 ## Memory cost on open and reload
 
-On open, shelf streams DETS entries through `dets:foldl/3`, validates them
-with your decoders, and inserts them into ETS in batches of 5,000 entries.
-It does not create a list of the full table.
+On open, shelf uses `dets:safe_fixtable/2` to fix the table during traversal
+and `dets:select/3` to start reading entries in chunks. Shelf validates each
+entry with your decoders and inserts batches of 5,000 entries into ETS without
+building a list of the full table.
 
 Reload first loads a scratch ETS table while the live table remains in
 memory. After validation, it clears the live table and transfers entries

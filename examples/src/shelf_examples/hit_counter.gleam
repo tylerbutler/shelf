@@ -1,8 +1,9 @@
-/// Hit Counter — a shelf example demonstrating atomic counters with PersistentSet.
-///
-/// Uses `update_counter` to atomically increment integer values in an
-/// ETS-backed persistent set table. This is the recommended pattern for
-/// counters, rate limiters, and similar "increment a value by key" use cases.
+//// Hit Counter — a shelf example demonstrating atomic counters with PersistentSet.
+////
+//// Uses `update_counter` to atomically increment integer values in an
+//// ETS-backed persistent set table. This is the recommended pattern for
+//// counters, rate limiters, and similar "increment a value by key" use cases.
+
 import gleam/dynamic/decode
 import gleam/int
 import gleam/io

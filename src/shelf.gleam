@@ -93,8 +93,9 @@
 //// - DETS has a 2 GB maximum file size
 //// - No ordered set (DETS doesn't support it)
 //// - DETS performs disk I/O — `save()` has real latency
-//// - Opening tables streams entries via `dets:foldl` directly into ETS
-////   without materializing a full list in memory.
+//// - On open, shelf reads DETS entries in chunks with `dets:select/3`,
+////   validates them, and inserts batches of 5,000 into ETS without
+////   building a list of the full table.
 ////
 //// ## Process Ownership
 ////
@@ -125,6 +126,7 @@
 import gleam/dynamic/decode
 import gleam/string
 
+/// A failure returned by shelf table and storage operations.
 pub type ShelfError {
   /// No value found for the given key
   NotFound

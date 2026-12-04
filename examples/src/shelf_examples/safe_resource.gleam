@@ -1,14 +1,15 @@
-/// Safe Resource Management — demonstrates shelf's resource-safety patterns.
-///
-/// This example covers three approaches to managing persistent tables:
-///
-/// 1. **with_table** — automatic open/close via a callback. The table is
-///    guaranteed to close even if the callback returns an error.
-/// 2. **Manual save/reload cycle** — checkpoint your data with save(),
-///    then undo unsaved changes with reload(). Finish with sync() to
-///    ensure the DETS write buffer is flushed to the OS.
-/// 3. **Configured scope** with WriteThrough, application errors, and a
-///    decoder that preserves a native Gleam record.
+//// Safe Resource Management — demonstrates shelf's resource-safety patterns.
+////
+//// This example covers three approaches to managing persistent tables:
+////
+//// 1. **with_table** — automatic open/close via a callback. The table is
+////    guaranteed to close even if the callback returns an error.
+//// 2. **Manual save/reload cycle** — checkpoint your data with save(),
+////    then undo unsaved changes with reload(). Finish with sync() to
+////    ensure the DETS write buffer is flushed to the OS.
+//// 3. **Configured scope** with WriteThrough, application errors, and a
+////    decoder that preserves a native Gleam record.
+
 import gleam/dynamic
 import gleam/dynamic/decode
 import gleam/erlang/atom
