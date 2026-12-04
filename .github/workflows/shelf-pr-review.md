@@ -17,6 +17,7 @@ on:
         default: false
         type: boolean
   roles: [admin, maintainer, write]
+  bots: ["tylerbutler-release-bot[bot]"]
   reaction: none
   status-comment: false
   permissions:
@@ -192,6 +193,6 @@ Use `create_pull_request_review_comment` for actionable findings on diff lines, 
 
 Submit one consolidated `COMMENT` review with `submit_pull_request_review`, including the reviewed SHA, a brief findings summary, and actual test results. The native handler batches the inline comments into that review. If there are no actionable findings, say so without implying that checks passed. Do not submit `APPROVE` or `REQUEST_CHANGES`, change code, resolve threads, or merge. Use `create_check_run` to summarize the review request or blocker; publication occurs in a separate job.
 
-The initial review remains limited to eligible non-draft same-repository PRs. Manual dispatch with `pr_number` supports a missed review; set `retry: true` only after inspecting a failed publication. A second attempt can recover safe-output failure even if analysis succeeded. App-authored draft fix PRs require a human to mark them ready, and the collaborator gate can require manual dispatch by a collaborator.
+The initial review remains limited to eligible non-draft same-repository PRs. Manual dispatch with `pr_number` supports a missed review; set `retry: true` only after inspecting a failed publication. A second attempt can recover safe-output failure even if analysis succeeded. The actor gate admits collaborators with admin, maintainer, or write access and `tylerbutler-release-bot[bot]`. App-authored draft fix PRs require a human to mark them ready.
 
 After a failed run, `shelf-agent-failure.yml` comments on the source PR with a link to the run attempt, including setup and incomplete-work failures.
