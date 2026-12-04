@@ -1,0 +1,51 @@
+name: Shelf Issue Worker Failure Report
+
+on:
+  workflow_run:
+    workflows: [Shelf Issue Worker]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  report:
+    if: >-
+      github.repository == 'tylerbutler/shelf' &&
+      contains(fromJSON('["failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion) &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/shelf-issue-worker.lock.yml' &&
+      (github.event.workflow_run.event == 'issues' ||
+        github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-slim
+    permissions:
+      issues: write
+    steps:
+      - name: Comment on the source issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # ratchet:actions/github-script@v9.0.0
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const match = /^Shelf issue fix #([1-9][0-9]*)$/.exec(run.display_title);
+            const issueNumber = Number(match?.[1]);
+            if (!Number.isSafeInteger(issueNumber)) {
+              throw new Error('Run title does not identify a source issue');
+            }
+            const actor = run.triggering_actor?.login ?? run.actor.login;
+            const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...context.repo,
+              username: actor,
+            });
+            if (!['admin', 'maintain', 'write'].includes(access.permission)) {
+              core.notice('Skipping failure comment: actor lacks write access');
+              return;
+            }
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: issueNumber,
+              body: [
+                'Shelf Issue Worker failed for this issue.',
+                '',
+                `[View the failed run](${run.html_url}/attempts/${run.run_attempt}). Check the logs and any worker branch or PR before retrying.`,
+              ].join('\n'),
+            });
