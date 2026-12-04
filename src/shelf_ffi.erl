@@ -25,64 +25,62 @@
 %% accepts arbitrary terms as names: the reference prevents stale cleanup
 %% from affecting a replacement, without allocating atoms from paths.
 %%
-%% The registry ETS table is owned by a dedicated long-lived process
-%% (shelf_dets_registry_owner) so it survives the death of any individual
-%% caller process.
+%% A dedicated, unlinked process owns the registry so it survives the
+%% death of any individual caller. The named ETS table is also the only
+%% publication point: there is no separate process name to claim first.
 
 -define(REGISTRY, shelf_dets_registry).
 
 ensure_registry() ->
     case ets:whereis(?REGISTRY) of
-        undefined -> start_registry_owner();
+        undefined ->
+            try start_registry_owner() catch
+                error:system_limit -> registry_start_error(system_limit)
+            end;
         _ -> ok
     end.
 
 start_registry_owner() ->
-    Pid = spawn(fun registry_loop/0),
-    try register(shelf_dets_registry_owner, Pid) of
-        true ->
-            Pid ! {create_registry, self()},
+    Ready = alias([reply]),
+    try
+        {Pid, Monitor} = spawn_monitor(fun() -> init_registry(Ready) end),
+        try
             receive
-                {registry_created, Pid} -> ok
+                {Ready, ok} -> ok;
+                {'DOWN', Monitor, process, Pid, Reason} ->
+                    registry_start_error(Reason)
             after 5000 ->
-                error(registry_timeout)
+                registry_start_error(timeout)
             end
+        after
+            demonitor(Monitor, [flush])
+        end
+    after
+        %% A caller timeout must not kill an owner that may have just
+        %% published the table. Discard its reply instead.
+        unalias(Ready),
+        receive {Ready, ok} -> ok after 0 -> ok end
+    end.
+
+init_registry(Ready) ->
+    try ets:new(?REGISTRY, [set, public, named_table, {read_concurrency, true}]) of
+        ?REGISTRY ->
+            Ready ! {Ready, ok},
+            registry_loop()
     catch
         error:badarg ->
-            %% Another process won the race to register. Stop the orphan.
-            Pid ! stop,
-            wait_for_registry(20)
+            %% A contender can lose only to an already published table.
+            case ets:whereis(?REGISTRY) of
+                undefined -> exit({ets_new, badarg});
+                _ -> Ready ! {Ready, ok}, ok
+            end
     end.
 
 registry_loop() ->
-    receive
-        {create_registry, From} ->
-            try
-                ets:new(?REGISTRY, [set, public, named_table,
-                                    {keypos, 1}, {read_concurrency, true}]),
-                From ! {registry_created, self()}
-            catch
-                _:badarg ->
-                    %% Table already exists (edge case), still ack.
-                    From ! {registry_created, self()}
-            end,
-            registry_loop();
-        stop ->
-            ok;
-        _ ->
-            registry_loop()
-    end.
+    receive _ -> registry_loop() end.
 
-wait_for_registry(0) ->
-    error(registry_not_available);
-wait_for_registry(N) ->
-    case ets:whereis(?REGISTRY) of
-        undefined ->
-            timer:sleep(50),
-            wait_for_registry(N - 1);
-        _ ->
-            ok
-    end.
+registry_start_error(Reason) ->
+    {error, translate_error({registry_start_failed, Reason})}.
 
 reserve_path(Path, Name) ->
     case ets:insert_new(?REGISTRY, {Path, Name}) of
@@ -150,10 +148,12 @@ closed_identity_is_retired(Key, Name) ->
 %% after failed reopen loses DETS' filename. Delete exact objects only:
 %% delayed guardian cleanup must never erase a replacement lifetime.
 unregister_dets_name(_Path, Dets) ->
-    ensure_registry(),
-    lists:foreach(fun(Object) -> ets:delete_object(?REGISTRY, Object) end,
-        ets:match_object(?REGISTRY, {'_', Dets})),
-    ok.
+    case ets:whereis(?REGISTRY) of
+        undefined -> ok;
+        Registry ->
+            lists:foreach(fun(Object) -> ets:delete_object(Registry, Object) end,
+                ets:match_object(Registry, {'_', Dets}))
+    end.
 
 %% Opening can repair via rename, changing the inode. Serialize initial
 %% acquisition/native open/post-open publication on this node using OTP's
@@ -227,7 +227,12 @@ open_no_load(Name, Path, Type) ->
 
 open_no_load(_Name, Path, Type, AccessMode)
         when AccessMode =:= protected; AccessMode =:= public ->
-    ensure_registry(),
+    case ensure_registry() of
+        ok -> reserve_and_open(Path, Type, AccessMode);
+        {error, _} = Error -> Error
+    end.
+
+reserve_and_open(Path, Type, AccessMode) ->
     Owner = self(),
     Lifetime = make_ref(),
     %% Reserve inside the guardian, after monitoring the owner. There is

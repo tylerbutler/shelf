@@ -1,0 +1,3 @@
+package = "shelf"
+kind = "Fixed"
+body = "Keep table opens working after the first opener exits during registry startup"
