@@ -7,8 +7,8 @@ These examples also serve as compile-time regression tests — breaking API chan
 ## Running
 
 ```bash
-# Build the examples and check the native record decoder (used in CI)
-cd examples && gleam test
+# Build the examples and run the decoder regression tests (used in CI)
+just check-examples
 
 # Build all examples
 cd examples && gleam build
@@ -62,3 +62,5 @@ Demonstrates three resource management patterns:
 ### schema_migration
 
 A worked end-to-end migration that walks through the canonical 6-step procedure: open the old DETS file with the previous decoders, transform every entry to the new value shape (`String` → `#(String, Int)`), write the result to a temporary path, atomically `rename` it over the live file, then reopen with the new decoders. Mirrors the procedure documented at [Schema Migration](https://shelf.tylerbutler.com/advanced/schema-migration/).
+
+The v2 decoder accepts only an exact `#(String, Int)` tuple. A stored tuple with extra fields causes `TypeMismatch` on open, leaving the original row intact.

@@ -21,6 +21,7 @@
 ///
 /// See https://shelf.tylerbutler.com/advanced/schema-migration/ for the
 /// prose version.
+import gleam/dynamic
 import gleam/dynamic/decode
 import gleam/int
 import gleam/io
@@ -156,8 +157,15 @@ fn reopen_and_print() -> Nil {
   Nil
 }
 
-fn new_value_decoder() -> decode.Decoder(#(String, Int)) {
+/// Accept only the native v2 session pair, without discarding stored fields.
+pub fn new_value_decoder() -> decode.Decoder(#(String, Int)) {
   use user_id <- decode.field(0, decode.string)
   use created_at <- decode.field(1, decode.int)
-  decode.success(#(user_id, created_at))
+  use stored <- decode.then(decode.dynamic)
+  let pair = #(user_id, created_at)
+  let tuple = dynamic.array([dynamic.string(user_id), dynamic.int(created_at)])
+  case stored == tuple {
+    True -> decode.success(pair)
+    False -> decode.failure(pair, "#(String, Int)")
+  }
 }
