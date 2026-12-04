@@ -174,3 +174,5 @@ gh workflow run shelf-pr-caretaker.lock.yml --ref main \
 ```
 
 In the Actions UI, supply the same JSON in the generated `aw_context` input. Admission pins the live head, then checkout and publication checks reject a changed revision. A dispatch with only `pr_number` stops with guidance instead of running against main.
+
+After a failed run, `shelf-agent-failure.yml` comments on the source PR with a link to the run attempt, including setup and incomplete-work failures.

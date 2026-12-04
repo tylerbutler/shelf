@@ -247,4 +247,4 @@ After inspecting a failed or blocked attempt, dispatch with `retry: true` to ret
 
 The worker creates draft PRs under gh-aw's default policy and requests human review. The release App publishes them so normal PR CI can start. The separate reviewer keeps its own draft and collaborator gates; a human may need to mark the PR ready and dispatch that reviewer. No automatic approval or merge is enabled.
 
-After a failed run, `shelf-issue-worker-failure.yml` checks the triggering collaborator's access and comments on the source issue with a link to that run attempt. It also covers setup and incomplete-work failures. The reporter does not execute repository code, publish agent-generated text, or claim that no branch or PR exists.
+After a failed run, `shelf-agent-failure.yml` checks the triggering collaborator's access and comments on the source issue with a link to that run attempt. It also covers setup and incomplete-work failures. The reporter does not execute repository code, publish agent-generated text, or claim that no branch or PR exists.

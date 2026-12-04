@@ -88,3 +88,5 @@ Commit the patch on exactly `agent-docs/${{ env.SHELF_DOCS_REVISION }}` and requ
 This workflow remains manual. Safe outputs publish a draft PR under gh-aw's default policy and request human review; no approval or merge is enabled.
 
 The revision-scoped branch prevents duplicate publication for the same main revision. If a failed publication leaves that branch without a PR, inspect and recover it before retrying; the handler will not replace an existing branch.
+
+After a failed run, `shelf-agent-failure.yml` opens a failure issue with a link to the run attempt, or comments on the existing open failure issue. It covers setup and incomplete-work failures without executing repository code or publishing agent-generated text. Close the failure issue after recovery; a later failure can open a new issue.
