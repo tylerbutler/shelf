@@ -31,19 +31,8 @@ tools:
     - git log
     - git show
     - git rev-parse
-    - gleam format
-    - gleam check
-    - gleam test
-    - gleam build
-    - just format-check
-    - just check
-    - just test
-    - just build
-    - just build-strict
-    - just check-examples
-    - just docs
-    - just build-site
-    - just change
+    - gleam
+    - just
   cli-proxy: false
 network: defaults
 ---

@@ -1,0 +1,127 @@
+name: Shelf Agent Failure Report
+
+on:
+  workflow_run:
+    workflows: [Shelf Issue Worker, Shelf Initial PR Review, Shelf PR Caretaker, Shelf Documentation Tender]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  report:
+    if: >-
+      github.repository == 'tylerbutler/shelf' &&
+      contains(fromJSON('["failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion) &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-slim
+    concurrency:
+      group: shelf-agent-failure-reports
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      issues: write
+    steps:
+      - name: Report the failed agent run
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # ratchet:actions/github-script@v9.0.0
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const routes = {
+              '.github/workflows/shelf-issue-worker.lock.yml': {
+                name: 'Shelf Issue Worker',
+                events: ['issues', 'workflow_dispatch'],
+                title: /^Shelf issue fix #([1-9][0-9]*)$/,
+                type: 'issue',
+              },
+              '.github/workflows/shelf-pr-review.lock.yml': {
+                name: 'Shelf Initial PR Review',
+                events: ['pull_request_target', 'workflow_dispatch'],
+                title: /^Shelf initial review #([1-9][0-9]*)$/,
+                type: 'PR',
+              },
+              '.github/workflows/shelf-pr-caretaker.lock.yml': {
+                name: 'Shelf PR Caretaker',
+                events: ['pull_request_review', 'workflow_dispatch'],
+                title: /^Shelf caretaker #([1-9][0-9]*)$/,
+                type: 'PR',
+                bots: ['tylerbutler-release-bot', 'copilot', 'copilot-swe-agent'],
+              },
+              '.github/workflows/shelf-docs-tender.lock.yml': {
+                name: 'Shelf Documentation Tender',
+                events: ['workflow_dispatch'],
+                type: 'docs',
+              },
+            };
+            const route = routes[run.path];
+            if (!route || run.name !== route.name || !route.events.includes(run.event) ||
+                (!['pull_request_target', 'pull_request_review'].includes(run.event) &&
+                  run.head_branch !== 'main')) {
+              core.notice('Skipping failure report: unexpected workflow, event, or branch');
+              return;
+            }
+            const actor = run.triggering_actor ?? run.actor;
+            const approvedAgent = actor.type === 'Bot' &&
+              route.bots?.includes(actor.login.replace(/\[bot\]$/, '').toLowerCase());
+            if (!approvedAgent) {
+              const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
+                ...context.repo,
+                username: actor.login,
+              });
+              if (!['admin', 'maintain', 'write'].includes(access.permission)) {
+                core.notice('Skipping failure comment: actor lacks write access');
+                return;
+              }
+            }
+            const marker = `<!-- shelf-agent-failure:${run.id}:${run.run_attempt} -->`;
+            const link = `[View the failed run](${run.html_url}/attempts/${run.run_attempt}).`;
+            let issueNumber;
+            let body;
+            if (route.type === 'docs') {
+              const docsMarker = '<!-- shelf-docs-tender-failure -->';
+              const issues = await github.paginate(github.rest.issues.listForRepo, {
+                ...context.repo,
+                state: 'open',
+                per_page: 100,
+              });
+              const existing = issues.find(issue =>
+                !issue.pull_request && issue.body?.includes(docsMarker));
+              body = [
+                docsMarker,
+                marker,
+                'Shelf Documentation Tender failed.',
+                '',
+                `${link} Check the logs and any documentation branch or PR before retrying.`,
+              ].join('\n');
+              if (!existing) {
+                await github.rest.issues.create({
+                  ...context.repo,
+                  title: 'Shelf Documentation Tender failure',
+                  body,
+                });
+                return;
+              }
+              issueNumber = existing.number;
+              if (existing.body.includes(marker)) return;
+            } else {
+              issueNumber = Number(route.title.exec(run.display_title)?.[1]);
+              if (!Number.isSafeInteger(issueNumber)) {
+                throw new Error('Run title does not identify a source issue or PR');
+              }
+              body = [
+                marker,
+                `${route.name} failed for this ${route.type}.`,
+                '',
+                `${link} Check the logs and any branch, PR, or review output before retrying.`,
+              ].join('\n');
+            }
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo,
+              issue_number: issueNumber,
+              per_page: 100,
+            });
+            if (comments.some(comment => comment.body?.includes(marker))) return;
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: issueNumber,
+              body,
+            });
