@@ -20,6 +20,12 @@ fn write_raw_dets_entry(path: String, key: String, value: a) -> Nil
 @external(erlang, "type_safety_test_ffi", "insert_raw_dets")
 fn insert_raw_dets(table: table, entry: Dynamic) -> Nil
 
+@external(erlang, "reload_atomicity_test_ffi", "is_dets_fixed")
+fn is_dets_fixed(table: table) -> Bool
+
+@external(erlang, "reload_atomicity_test_ffi", "is_linked_to_dets_worker")
+fn is_linked_to_dets_worker(table: table) -> Bool
+
 fn rejects_oversized_reload(
   open: fn(String, String) -> Result(table, shelf.ShelfError),
   insert: fn(table, String, Int) -> Result(Nil, shelf.ShelfError),
@@ -413,4 +419,47 @@ pub fn bounded_reload_bag_end_marker_key_test() -> Nil {
   let assert Ok(Nil) = duplicate_bag.close(table)
   test_helper.cleanup(bag_path)
   test_helper.cleanup(duplicates_path)
+}
+
+pub fn failed_reload_unfixes_and_unlinks_dets_on_type_mismatch_test() -> Nil {
+  use directory <- storage_safety_test.with_directory
+  let path = directory <> "/reload_unfix_type_mismatch.dets"
+  let assert Ok(table) =
+    set.open("reload_unfix_tm", path, directory, decode.string, decode.int)
+  let assert Ok(Nil) = set.insert(table, "live", 42)
+  insert_raw_dets(
+    table,
+    dynamic.array([dynamic.string("bad"), dynamic.string("not_an_int")]),
+  )
+
+  let assert Error(shelf.TypeMismatch(_)) = set.reload(table)
+  assert !is_dets_fixed(table)
+  assert !is_linked_to_dets_worker(table)
+  assert set.to_list(table) == Ok([#("live", 42)])
+  let assert Ok(Nil) = set.close(table)
+  Nil
+}
+
+pub fn failed_reload_unfixes_and_unlinks_dets_on_decoder_panic_test() -> Nil {
+  use directory <- storage_safety_test.with_directory
+  let path = directory <> "/reload_unfix_panic.dets"
+  let decoder = {
+    use value <- decode.then(decode.int)
+    case value {
+      999 -> panic as "decoder boom"
+      _ -> decode.success(value)
+    }
+  }
+  let assert Ok(table) =
+    set.open("reload_unfix_panic", path, directory, decode.string, decoder)
+  let assert Ok(Nil) = set.insert(table, "bomb", 999)
+  let assert Ok(Nil) = set.save(table)
+  let assert Ok(Nil) = set.insert(table, "bomb", 1)
+
+  let assert Error(shelf.ErlangError(_)) = set.reload(table)
+  assert !is_dets_fixed(table)
+  assert !is_linked_to_dets_worker(table)
+  assert set.lookup(table, "bomb") == Ok(1)
+  let assert Ok(Nil) = set.close(table)
+  Nil
 }

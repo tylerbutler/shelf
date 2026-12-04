@@ -266,25 +266,58 @@ open_no_load(_Name, Path, Type, AccessMode)
 
 open_reserved(Path, Type, AccessMode, Name, Guardian) ->
     %% OTP 27 DETS requires a charlist filename (file:* accepts binaries).
-    case dets:open_file(Name, [
-        {file, unicode:characters_to_list(Path)}, {type, Type}, {repair, true}
-    ]) of
+    try
+        dets:open_file(Name, [
+            {file, unicode:characters_to_list(Path)}, {type, Type}, {repair, true}
+        ])
+    of
         {ok, Dets} ->
-            %% Repair may have replaced the inode. Publish before releasing
-            %% the node-local opening lock, and before any user decoding.
-            case snapshot_request(Guardian, finish_open) of
-                ok ->
-                    Ets = ets:new(shelf_ets, [Type, AccessMode, {keypos, 1}, {read_concurrency, true}]),
-                    {ok, {Ets, Dets, Guardian}};
-                {error, _} = Error ->
-                    _ = dets:close(Dets),
-                    snapshot_request(Guardian, release_reservation),
-                    Error
-            end;
+            open_reserved_dets(Dets, Type, AccessMode, Guardian);
         {error, Reason} ->
             snapshot_request(Guardian, release_reservation),
             {error, translate_error(Reason)}
+    catch
+        _:Reason ->
+            close_dets_safe(Name),
+            release_reservation_safe(Guardian),
+            {error, translate_error(Reason)}
     end.
+
+open_reserved_dets(Dets, Type, AccessMode, Guardian) ->
+    %% Repair may have replaced the inode. Publish before releasing
+    %% the node-local opening lock, and before any user decoding.
+    try snapshot_request(Guardian, finish_open) of
+        ok ->
+            try
+                Ets = ets:new(shelf_ets, [Type, AccessMode, {keypos, 1}, {read_concurrency, true}]),
+                {ok, {Ets, Dets, Guardian}}
+            catch
+                _:Reason ->
+                    close_dets_safe(Dets),
+                    release_reservation_safe(Guardian),
+                    {error, translate_error(Reason)}
+            end;
+        {error, _} = Error ->
+            close_dets_safe(Dets),
+            snapshot_request(Guardian, release_reservation),
+            Error
+    catch
+        exit:{shelf_guardian_failed, _} = GuardianFailed ->
+            close_dets_safe(Dets),
+            exit(GuardianFailed);
+        _:Reason ->
+            close_dets_safe(Dets),
+            release_reservation_safe(Guardian),
+            {error, translate_error(Reason)}
+    end.
+
+close_dets_safe(Dets) ->
+    try dets:close(Dets) catch _:_ -> ok end,
+    ok.
+
+release_reservation_safe(Guardian) ->
+    try snapshot_request(Guardian, release_reservation) catch _:_ -> ok end,
+    ok.
 
 guard_reservation(Owner, Monitor, Path, Name, Snapshot) ->
     receive
@@ -621,8 +654,9 @@ snapshot_request(Guardian, Operation) ->
     end.
 
 %% ── Streaming DETS → ETS loaders ────────────────────────────────────────
-%% Validate and insert entries one at a time using dets:foldl, avoiding
-%% materializing the entire DETS contents into a Gleam list.
+%% Validate and insert entries one at a time using chunked dets:select with
+%% explicit safe_fixtable cleanup, avoiding materializing the entire DETS
+%% contents into a Gleam list.
 %% To avoid row-by-row ETS boundary crossing, we batch entries.
 
 -define(LOAD_BATCH_SIZE, 5000).
@@ -633,48 +667,66 @@ flush_batch(_Ets, []) -> ok;
 %% callers that expect values under a key to stay in DETS order.
 flush_batch(Ets, Batch) -> ets:insert(Ets, lists:reverse(Batch)).
 
-%% Abort on first decode failure using throw.
+%% Abort immediately on the first decode failure while always unfixing DETS.
 %% DecoderFun takes a raw entry and returns {ok, Pair} or {error, Errors}.
 dets_fold_into_ets_strict(Dets, Ets, DecoderFun) ->
     try
-        Result = dets:foldl(
-            fun(Entry, {Count, Batch}) ->
-                %% Field decoders accept larger tuples; reject them before
-                %% decoding can silently discard persisted fields.
-                case is_tuple(Entry) andalso tuple_size(Entry) =:= 2 of
-                    true -> ok;
-                    false ->
-                        throw({type_mismatch, [
-                            {decode_error, <<"Tuple of size 2">>,
-                                gleam_stdlib:classify_dynamic(Entry), []}
-                        ]})
-                end,
-                case DecoderFun(Entry) of
-                    {ok, Pair} ->
-                        NewBatch = [Pair | Batch],
-                        case Count + 1 of
-                            ?LOAD_BATCH_SIZE ->
-                                flush_batch(Ets, NewBatch),
-                                {0, []};
-                            NewCount ->
-                                {NewCount, NewBatch}
-                        end;
-                    {error, Errors} ->
-                        throw({type_mismatch, Errors})
-                end
-            end,
-            {0, []},
-            Dets
-        ),
-        case Result of
-            {error, Reason} -> {error, translate_error(Reason)};
-            {_, FinalBatch} ->
-                flush_batch(Ets, FinalBatch),
-                {ok, nil}
+        ok = dets:safe_fixtable(Dets, true),
+        try
+            dets_select_into_ets_strict(
+                dets:select(Dets, [{'_', [], ['$_']}], ?LOAD_BATCH_SIZE),
+                Ets,
+                DecoderFun,
+                0,
+                []
+            )
+        after
+            try dets:safe_fixtable(Dets, false) catch _:_ -> ok end
         end
     catch
-        throw:{type_mismatch, Errors} -> {error, {type_mismatch, Errors}};
         _:CatchReason -> {error, translate_error(CatchReason)}
+    end.
+
+dets_select_into_ets_strict('$end_of_table', Ets, _DecoderFun, _Count, Batch) ->
+    flush_batch(Ets, Batch),
+    {ok, nil};
+dets_select_into_ets_strict({error, Reason}, _Ets, _DecoderFun, _Count, _Batch) ->
+    {error, translate_error(Reason)};
+dets_select_into_ets_strict({Entries, Continuation}, Ets, DecoderFun, Count, Batch) ->
+    case decode_entries_into_ets(Entries, Ets, DecoderFun, Count, Batch) of
+        {ok, NextCount, NextBatch} ->
+            dets_select_into_ets_strict(
+                dets:select(Continuation), Ets, DecoderFun, NextCount, NextBatch
+            );
+        {error, _} = Error ->
+            Error
+    end.
+
+decode_entries_into_ets([], _Ets, _DecoderFun, Count, Batch) ->
+    {ok, Count, Batch};
+decode_entries_into_ets([Entry | Rest], Ets, DecoderFun, Count, Batch) ->
+    %% Field decoders accept larger tuples; reject them before
+    %% decoding can silently discard persisted fields.
+    case is_tuple(Entry) andalso tuple_size(Entry) =:= 2 of
+        true ->
+            case DecoderFun(Entry) of
+                {ok, Pair} ->
+                    NewBatch = [Pair | Batch],
+                    case Count + 1 of
+                        ?LOAD_BATCH_SIZE ->
+                            flush_batch(Ets, NewBatch),
+                            decode_entries_into_ets(Rest, Ets, DecoderFun, 0, []);
+                        NewCount ->
+                            decode_entries_into_ets(Rest, Ets, DecoderFun, NewCount, NewBatch)
+                    end;
+                {error, Errors} ->
+                    {error, {type_mismatch, Errors}}
+            end;
+        false ->
+            {error, {type_mismatch, [
+                {decode_error, <<"Tuple of size 2">>,
+                    gleam_stdlib:classify_dynamic(Entry), []}
+            ]}}
     end.
 
 %% ── Validated reload ────────────────────────────────────────────────────
@@ -1142,26 +1194,7 @@ safe_save_impl(Ets, Dets, OrigPath, TmpPath, Type, TmpName) ->
             %% Opening an already-open DETS table again increments this
             %% caller's open count. A later cleanup would then leave DETS
             %% open, and a reopened table could read stale disk contents.
-            Recovery = case dets:info(Dets) of
-                undefined ->
-                    RecoveryGuardian = element(4, Dets),
-                    ok = snapshot_request(RecoveryGuardian, begin_recovery),
-                    _ = (catch dets:open_file(Dets, [
-                        {file, unicode:characters_to_list(OrigPath)},
-                        {type, Type},
-                        {repair, true}
-                    ])),
-                    case snapshot_request(RecoveryGuardian, finish_recovery) of
-                        ok -> ok;
-                        {error, _} = ReservationError ->
-                            %% Never leave a recovered native handle active
-                            %% without its identity, or unlock before close.
-                            _ = dets:close(Dets),
-                            snapshot_request(RecoveryGuardian, release_open_lock),
-                            ReservationError
-                    end;
-                _ -> ok
-            end,
+            Recovery = recover_original_dets(Dets, OrigPath, Type),
             case Recovery of
                 {error, _} -> Recovery;
                 ok ->
@@ -1170,6 +1203,47 @@ safe_save_impl(Ets, Dets, OrigPath, TmpPath, Type, TmpName) ->
                         _ -> {error, translate_error(Error)}
                     end
             end
+    end.
+
+recover_original_dets(Dets, OrigPath, Type) ->
+    case dets:info(Dets) of
+        undefined ->
+            RecoveryGuardian = element(4, Dets),
+            ok = snapshot_request(RecoveryGuardian, begin_recovery),
+            try
+                try
+                    _ = dets:open_file(Dets, [
+                        {file, unicode:characters_to_list(OrigPath)},
+                        {type, Type},
+                        {repair, true}
+                    ]),
+                    ok
+                catch
+                    _:_ -> ok
+                end,
+                case snapshot_request(RecoveryGuardian, finish_recovery) of
+                    ok -> ok;
+                    {error, _} = ReservationError ->
+                        %% Never leave a recovered native handle active
+                        %% without its identity, or unlock before close.
+                        try dets:close(Dets)
+                        catch _:_ -> ok
+                        after snapshot_request(RecoveryGuardian, release_open_lock)
+                        end,
+                        ReservationError
+                end
+            catch
+                exit:{shelf_guardian_failed, _} = GuardianFailed ->
+                    close_dets_safe(Dets),
+                    exit(GuardianFailed);
+                _:RecoveryReason ->
+                    close_dets_safe(Dets),
+                    try snapshot_request(RecoveryGuardian, release_open_lock)
+                    catch _:_ -> ok
+                    end,
+                    {error, translate_error(RecoveryReason)}
+            end;
+        _ -> ok
     end.
 
 %% Only POSIX mode/uid/gid are represented here, not ACLs or extended metadata.
@@ -1318,10 +1392,15 @@ translate_error({file_error, _, enoent}) -> {file_error, <<"File not found">>};
 translate_error({file_error, _, eacces}) -> {file_error, <<"Permission denied">>};
 translate_error({file_error, _, enospc}) -> file_size_limit_exceeded;
 translate_error({file_error, _, Reason}) ->
-    {file_error, list_to_binary(io_lib:format("~p", [Reason]))};
+    {file_error, format_term(Reason)};
 translate_error({error, Reason}) -> translate_error(Reason);
 translate_error(Reason) ->
-    {erlang_error, list_to_binary(io_lib:format("~p", [Reason]))}.
+    {erlang_error, format_term(Reason)}.
+
+format_term(Term) ->
+    unicode:characters_to_binary(
+        io_lib:format("~tp", [Term], [{chars_limit, 4096}])
+    ).
 
 %% Public non-owners have the same data-error classification as the owner.
 %% Protected non-owner writes raise badarg just like a deleted table does.
