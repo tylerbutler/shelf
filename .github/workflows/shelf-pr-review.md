@@ -113,6 +113,9 @@ permissions:
 checkout:
   pull-request: false
 timeout-minutes: 15
+engine:
+  id: copilot
+  model: gpt-6.2-sol
 imports:
   - shared/shelf-code.md
   - shared/shelf-safe-outputs.md

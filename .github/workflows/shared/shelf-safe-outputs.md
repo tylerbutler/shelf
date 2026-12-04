@@ -8,6 +8,7 @@ safe-outputs:
   report-missing-data: false
   report-missing-tool: false
   threat-detection:
+    model: gpt-6.2-sol
     report-as-issue: false
     continue-on-error: false
 ---
