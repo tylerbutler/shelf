@@ -1,5 +1,49 @@
 # Changelog
 
+## v1.2.0 - 2026-12-03
+
+#### Added
+
+##### Configured table scopes support custom settings and application errors.
+
+Use `with_table_config` in `shelf/set`, `shelf/bag`, or `shelf/duplicate_bag`
+to open a table with a `Config` and close it after the callback. Scopes
+support WriteThrough, Public access, and the configured write coordination.
+Existing `with_table` signatures and defaults are unchanged.
+
+On serialized Public WriteThrough tables, writes queued behind the final
+close return `TableClosed` without changing the file, even if the save
+fails. For Public WriteBack or caller-managed Public WriteThrough, stop
+writers before the callback returns.
+
+The `map_error` callback converts open errors, close errors, and rescued
+callback panics to your application's error type. Callback errors take
+precedence over close errors. For callback and close failures, the table is
+released before error mapping. If the final save fails, the scope releases
+the table and discards unsaved changes; use explicit `open_config` and
+`close` calls when you need to retain the handle and retry.
+##### Public tables support cross-process writes with configurable WriteThrough coordination.
+
+Use `shelf.access_mode(shelf.Public)` with `open_config` for sets, bags, and
+duplicate bags. Protected remains the default. Public WriteThrough queues
+complete mutations and owner lifecycle operations on the local node;
+`shelf.write_through_concurrency(shelf.CallerManaged)` lets applications
+supply their own coordination. Lifecycle operations remain owner-only, and
+WriteBack keeps direct ETS writes. Serialization does not make paired
+ETS/DETS writes crash-atomic. Reload decoders must not modify the table
+or wait for another writer. Handles opened with Shelf 1.1.4 remain usable
+after a live upgrade.
+
+#### Fixed
+
+##### Open error messages identify the table that failed.
+
+When opening a table returns `InvalidPath`, `FileError`, or `ErlangError`,
+the message includes the configured table name and the original reason.
+This helps identify the failed table when an application opens several
+tables. Error variants and reasons are preserved; other error variants
+remain unchanged.
+
 ## v1.1.4 - 2026-11-23
 
 #### Fixed
