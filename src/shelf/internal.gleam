@@ -510,6 +510,14 @@ pub fn dets_insert(
   object: #(k, v),
 ) -> Result(Nil, ShelfError)
 
+@external(erlang, "shelf_ffi", "dets_insert_new")
+@internal
+pub fn dets_insert_new(
+  ets: EtsReference,
+  dets: DetsReference,
+  object: #(k, v),
+) -> Result(Nil, ShelfError)
+
 @external(erlang, "shelf_ffi", "dets_insert_list")
 @internal
 pub fn dets_insert_list(
