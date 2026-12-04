@@ -1,0 +1,8 @@
+package = "shelf"
+kind = "Fixed"
+body = """
+Return valid, bounded UTF-8 strings for Erlang and panic errors.
+
+Error formatting now encodes non-ASCII paths as valid UTF-8 and caps
+formatted Erlang terms at 4096 characters. Also marks
+`shelf/internal.rescue` as `@internal`."""

@@ -359,6 +359,7 @@ pub fn mapped_with_table(
 }
 
 @external(erlang, "shelf_rescue_ffi", "rescue")
+@internal
 pub fn rescue(fun: fn() -> a) -> Result(a, String)
 
 /// Generic fold with key-value destructuring.

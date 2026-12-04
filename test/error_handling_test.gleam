@@ -1,5 +1,7 @@
+import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Pid}
+import gleam/list
 import gleam/string
 import guardian_test
 import shelf.{type ShelfError}
@@ -561,4 +563,41 @@ pub fn delete_file_reports_actual_permission_failure_test() -> Nil {
   let assert Error(test_helper.FileDeleteFailed(detail)) = result
   assert string.contains(detail, "eacces")
   assert string.contains(detail, path)
+}
+
+pub fn translate_error_returns_valid_utf8_for_unicode_paths_test() -> Nil {
+  use directory <- storage_safety_test.with_directory
+  list.each(["café", "日本語"], fn(subdir_name) {
+    let subdir = directory <> "/" <> subdir_name
+    let path = subdir <> "/corrupt.dets"
+    storage_safety_test.make_directory(subdir)
+    storage_safety_test.write_file(path, "not a dets file")
+    let assert Error(shelf.ErlangError(detail)) =
+      set.open(
+        name: "unicode_err",
+        path: path,
+        base_directory: directory,
+        key: decode.string,
+        value: decode.string,
+      )
+    let bytes = bit_array.from_string(detail)
+    let assert Ok(roundtrip) = bit_array.to_string(bytes)
+    assert roundtrip == detail
+    assert string.contains(detail, "not_a_dets_file")
+    case subdir_name {
+      "café" -> {
+        assert string.contains(detail, "café")
+      }
+      _ -> Nil
+    }
+  })
+}
+
+pub fn rescue_bounds_large_panic_messages_test() -> Nil {
+  let payload = string.repeat("x", 20_000)
+  let assert Error(detail) = internal.rescue(fn() { panic as payload })
+  let bytes = bit_array.from_string(detail)
+  let assert Ok(roundtrip) = bit_array.to_string(bytes)
+  assert roundtrip == detail
+  assert bit_array.byte_size(bytes) <= 4500
 }

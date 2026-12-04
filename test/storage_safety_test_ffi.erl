@@ -2,7 +2,10 @@
 -export([with_directory/1, write_file/2, read_file/1, list_directory/1,
          make_directory/1, symlink/2, with_read_only/2, in_other_process/1,
          with_rename_failure/2, with_delayed_guardian/3,
-         with_interrupted_open/2, with_paused_save/3, with_killed_save/4]).
+         with_interrupted_open/2, with_paused_save/3, with_killed_save/4,
+         can_acquire_open_lock/0, open_with_invalid_table_type/1,
+         open_with_finish_open_failure/1, registry_contains_path/1,
+         has_open_dets_for_path/1]).
 
 %% All fixture files belong to an exclusively acquired directory. Do not
 %% follow links during recursive cleanup, or touch a pre-existing fixture.
@@ -260,3 +263,89 @@ paused_save(Open, Save, Finish, Verify) ->
         await_down(Owner, OwnerMonitor),
         error(fixture_open_timeout)
     end.
+
+%% Non-blocking check that shelf_native_open is not leaked by a guardian.
+can_acquire_open_lock() ->
+    Lock = {shelf_native_open, self()},
+    case global:set_lock(Lock, [node()], 0) of
+        true ->
+            global:del_lock(Lock, [node()]),
+            true;
+        false ->
+            false
+    end.
+
+%% Exercise an exception raised by dets:open_file inside open_reserved/5
+%% while the guardian holds shelf_native_open and the registry reservation.
+open_with_invalid_table_type(Path) ->
+    shelf_ffi:open_no_load(<<"bad_type">>, Path, invalid_table_type, protected).
+
+%% Exercise finish_open returning an identity error after dets:open_file
+%% succeeds, keeping Owner alive so cleanup must come from open_reserved/5
+%% rather than owner-exit teardown.
+open_with_finish_open_failure(Path) ->
+    _ = dets:all(),
+    Server = whereis(dets),
+    Parent = self(),
+    Tag = make_ref(),
+    {Owner, Monitor} = spawn_monitor(fun() ->
+        receive {Tag, start} -> ok end,
+        Result = shelf_ffi:open_no_load(<<"finish_fail">>, Path, set, protected),
+        Parent ! {Tag, result, Result},
+        receive {Tag, stop} -> ok end
+    end),
+    try
+        true = erlang:suspend_process(Server),
+        1 = erlang:trace(Owner, true, [send]),
+        Owner ! {Tag, start},
+        Name = receive
+            {trace, Owner, send, {'$gen_call', _, {open, DetsName, _}}, Server} ->
+                DetsName
+        after 5000 -> error(open_not_queued)
+        end,
+        {shelf_dets, Owner, _, Guardian} = Name,
+        GuardianMonitor = monitor(process, Guardian),
+        true = erlang:suspend_process(Guardian),
+        try
+            true = erlang:resume_process(Server),
+            receive
+                {trace, Owner, send, {finish_open, Owner, _}, Guardian} -> ok
+            after 5000 -> error(finish_open_not_sent)
+            end,
+            ok = file:delete(Path),
+            true = erlang:resume_process(Guardian),
+            Result = receive
+                {Tag, result, R} -> R;
+                {'DOWN', Monitor, process, Owner, Reason} ->
+                    error({fixture_open_failed, Reason})
+            after 5000 -> error(fixture_open_timeout)
+            end,
+            await_down(Guardian, GuardianMonitor),
+            true = (dets:info(Name) =:= undefined),
+            true = can_acquire_open_lock(),
+            false = registry_contains_path(Path),
+            Owner ! {Tag, stop},
+            await_down(Owner, Monitor),
+            Result
+        after
+            try erlang:resume_process(Guardian) catch _:_ -> ok end,
+            demonitor(GuardianMonitor, [flush])
+        end
+    after
+        try erlang:resume_process(Server) catch _:_ -> ok end,
+        exit(Owner, kill),
+        demonitor(Monitor, [flush]),
+        flush_trace(Owner)
+    end.
+
+registry_contains_path(Path) ->
+    case ets:whereis(shelf_dets_registry) of
+        undefined -> false;
+        _ -> ets:member(shelf_dets_registry, Path)
+    end.
+
+has_open_dets_for_path(Path) ->
+    Target = unicode:characters_to_list(Path),
+    lists:any(fun(Dets) ->
+        dets:info(Dets, filename) =:= Target
+    end, dets:all()).

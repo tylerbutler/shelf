@@ -6,5 +6,7 @@ rescue(Fun) ->
         {ok, Fun()}
     catch
         Class:Reason ->
-            {error, unicode:characters_to_binary(io_lib:format("~p:~p", [Class, Reason]))}
+            {error, unicode:characters_to_binary(
+                io_lib:format("~tp:~tp", [Class, Reason], [{chars_limit, 4096}])
+            )}
     end.

@@ -1,3 +1,4 @@
+import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
 import gleam/list
 import gleam/result
@@ -9,6 +10,25 @@ import shelf/set
 
 @external(erlang, "storage_safety_test_ffi", "with_directory")
 pub fn with_directory(fun: fn(String) -> a) -> a
+
+@external(erlang, "storage_safety_test_ffi", "can_acquire_open_lock")
+fn can_acquire_open_lock() -> Bool
+
+@external(erlang, "storage_safety_test_ffi", "open_with_invalid_table_type")
+fn open_with_invalid_table_type(
+  path: String,
+) -> Result(Dynamic, shelf.ShelfError)
+
+@external(erlang, "storage_safety_test_ffi", "open_with_finish_open_failure")
+fn open_with_finish_open_failure(
+  path: String,
+) -> Result(Dynamic, shelf.ShelfError)
+
+@external(erlang, "storage_safety_test_ffi", "registry_contains_path")
+fn registry_contains_path(path: String) -> Bool
+
+@external(erlang, "storage_safety_test_ffi", "has_open_dets_for_path")
+fn has_open_dets_for_path(path: String) -> Bool
 
 @external(erlang, "storage_safety_test_ffi", "write_file")
 pub fn write_file(path: String, contents: String) -> Nil
@@ -395,6 +415,7 @@ pub fn failed_save_cleans_only_its_private_snapshot_test() -> Nil {
   let assert Ok(Nil) = set.insert(table, "key", 1)
   with_rename_failure(path, fn() {
     let assert Error(_) = set.save(table)
+    assert can_acquire_open_lock()
     assert list_directory(directory)
       == ["table.dets", "table.dets.original", "table.dets.tmp"]
     assert read_file(path <> ".tmp") == <<"unrelated":utf8>>
@@ -407,5 +428,29 @@ pub fn failed_save_cleans_only_its_private_snapshot_test() -> Nil {
   assert set.close(table) == Error(shelf.TableClosed)
   let assert Ok(reopened) = open(directory, "table.dets")
   let assert Ok(Nil) = set.close(reopened)
+  Nil
+}
+
+pub fn open_exception_releases_open_lock_and_reservation_test() -> Nil {
+  use directory <- with_directory()
+  let path = directory <> "/invalid_type.dets"
+  let assert Error(_) = open_with_invalid_table_type(path)
+  assert can_acquire_open_lock()
+  assert !registry_contains_path(path)
+  assert !has_open_dets_for_path(path)
+  let assert Ok(table) = open(directory, "invalid_type.dets")
+  let assert Ok(Nil) = set.close(table)
+  Nil
+}
+
+pub fn finish_open_failure_releases_open_lock_and_dets_test() -> Nil {
+  use directory <- with_directory()
+  let path = directory <> "/finish_open_fail.dets"
+  let assert Error(shelf.FileError(_)) = open_with_finish_open_failure(path)
+  assert can_acquire_open_lock()
+  assert !registry_contains_path(path)
+  assert !has_open_dets_for_path(path)
+  let assert Ok(table) = open(directory, "finish_open_fail.dets")
+  let assert Ok(Nil) = set.close(table)
   Nil
 }

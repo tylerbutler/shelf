@@ -40,6 +40,7 @@ pub fn update_counter_on_closed_table_errors_test() -> Nil {
   let assert Ok(13) = set.update_counter(table, "count", 3)
   let assert Ok(13) = set.lookup(table, "count")
   let assert Ok(Nil) = set.close(table)
+  assert set.update_counter(table, "count", 1) == Error(shelf.TableClosed)
   test_helper.cleanup(path)
   Nil
 }
