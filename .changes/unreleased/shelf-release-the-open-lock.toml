@@ -1,8 +1,0 @@
-package = "shelf"
-kind = "Fixed"
-body = """
-Release the open lock and reservations when open or save recovery raises.
-
-Unexpected exceptions during native table opening or save recovery now
-close DETS handles, remove registry entries, and release the node-local
-open lock instead of deadlocking later opens."""
