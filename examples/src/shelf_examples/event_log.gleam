@@ -1,13 +1,13 @@
-/// Page view event log — demonstrates shelf's PersistentDuplicateBag table type.
-///
-/// A duplicate bag preserves *all* inserted key-value pairs, even exact
-/// duplicates (same key AND same value). This makes it perfect for event
-/// logs where the same event can happen multiple times.
-///
-/// Scenario: We record page view events where the key is a URL path and
-/// the value is a Unix timestamp. Two views of "/home" at time 1000 are
-/// two distinct rows — unlike a regular bag which would deduplicate them.
-///
+//// Page view event log — demonstrates shelf's PersistentDuplicateBag table type.
+////
+//// A duplicate bag preserves *all* inserted key-value pairs, even exact
+//// duplicates (same key AND same value). This makes it perfect for event
+//// logs where the same event can happen multiple times.
+////
+//// Scenario: We record page view events where the key is a URL path and
+//// the value is a Unix timestamp. Two views of "/home" at time 1000 are
+//// two distinct rows — unlike a regular bag which would deduplicate them.
+
 import gleam/dynamic/decode
 import gleam/int
 import gleam/io

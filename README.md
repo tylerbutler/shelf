@@ -160,9 +160,9 @@ with extra fields with `TypeMismatch` before it runs your decoders. A failed
 open preserves the stored records, and a failed reload leaves the live ETS
 contents unchanged.
 
-> **Performance note**: The load streams entries through `dets:foldl`,
-> validates each entry, and inserts batches into ETS. Reload also keeps a
-> scratch table and needs transfer memory. See
+> **Performance note**: Shelf reads DETS in chunks with `dets:select/3`,
+> validates each entry, and inserts batches of 5,000 into ETS. Reload also
+> keeps a scratch table and needs transfer memory. See
 > [Memory cost on open and reload](https://shelf.tylerbutler.com/advanced/persistence-operations/#memory-cost-on-open-and-reload).
 
 ### Schema Migration

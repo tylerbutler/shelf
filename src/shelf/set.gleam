@@ -333,6 +333,8 @@ pub fn insert_new(
 
 /// Delete the entry with the given key.
 ///
+/// This operation is idempotent and returns `Ok(Nil)` if the key is absent.
+///
 pub fn delete_key(
   from table: PersistentSet(k, v),
   key key: k,
@@ -347,6 +349,8 @@ pub fn delete_key(
 /// value doesn't match, nothing is deleted — useful for optimistic
 /// concurrency patterns where you want to avoid clobbering a concurrent
 /// update.
+///
+/// This operation is idempotent and returns `Ok(Nil)` if the pair is absent.
 ///
 pub fn delete_object(
   from table: PersistentSet(k, v),
@@ -366,6 +370,8 @@ pub fn delete_object(
 ///
 /// The table remains open and usable after this call — only the data
 /// is removed. To release the table entirely, use `close`.
+///
+/// This operation is idempotent and returns `Ok(Nil)` if the table is empty.
 ///
 pub fn delete_all(from table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
   internal.generic_delete_all(table.ets, table.dets, table.strategy)
