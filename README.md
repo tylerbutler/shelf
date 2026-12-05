@@ -437,6 +437,7 @@ lists every error variant and what to do about the common ones.
 - **Erlang only**: Requires the BEAM runtime (no JavaScript target)
 - **Single node**: DETS is local to one node (use Mnesia for distribution)
 - **One table per file**: Table names are only labels and need not be unique, but each database file can have one live shelf table per VM, including during save. A second open through the same path, a hard link, or a filesystem-supported case or Unicode alias returns `NameConflict`, even in the same process.
+- **Registry startup**: The first open starts the reservation registry. If that caller exits, other callers can still open tables without restarting the VM. If the registry cannot start, `open()` returns `ErlangError`.
 - **Filesystem identity**: Opening requires reliable device and nonzero inode values. If the filesystem cannot provide them, shelf returns `FileError` without loading entries or returning a table handle.
 - **Loading large tables**: Open and reload validate DETS entries in batches. Reload also needs a scratch ETS table and transfer memory. Details and limits: [Memory cost on open and reload](https://shelf.tylerbutler.com/advanced/persistence-operations/#memory-cost-on-open-and-reload).
 
