@@ -37,6 +37,11 @@ import shelf/internal.{
 }
 
 /// An open persistent bag table with typed keys and values.
+///
+/// Reads use in-memory ETS. Writes update ETS and use DETS according to
+/// the configured write mode.
+///
+/// The table stores the decoders that validate entries loaded from DETS.
 pub opaque type PersistentBag(k, v) {
   PersistentBag(
     ets: EtsReference,
@@ -117,7 +122,10 @@ pub fn open(
   )
 }
 
-/// Close the table, saving all data to disk.
+/// Close the table, saving all data to disk. Only the owner can close it.
+///
+/// Shelf saves a final snapshot of ETS to DETS, closes the DETS file,
+/// deletes the ETS table, and releases the path reservation.
 ///
 /// On `Ok(Nil)`, the handle must not be used again. If the final save
 /// fails with a retryable persistence error, `close()` returns
@@ -212,6 +220,9 @@ pub fn with_table_config(
 
 /// Look up all values for a key.
 ///
+/// Reads from ETS without disk I/O. Lookups have low latency, but the
+/// time to collect the values depends on how many match the key.
+///
 /// Returns `Error(NotFound)` if the key does not exist.
 ///
 pub fn lookup(
@@ -265,6 +276,10 @@ pub fn size(of table: PersistentBag(k, v)) -> Result(Int, ShelfError) {
 
 /// Insert a key-value pair. Duplicate key-value pairs are ignored.
 ///
+/// In `WriteBack` mode, this updates ETS only. Call `save()` to persist
+/// the changes before close. In `WriteThrough` mode, this writes to DETS
+/// first, then updates ETS.
+///
 pub fn insert(
   into table: PersistentBag(k, v),
   key key: k,
@@ -286,6 +301,8 @@ pub fn insert_list(
 
 /// Delete all values for the given key.
 ///
+/// This operation is idempotent and returns `Ok(Nil)` if the key is absent.
+///
 pub fn delete_key(
   from table: PersistentBag(k, v),
   key key: k,
@@ -297,6 +314,8 @@ pub fn delete_key(
 ///
 /// Only the exact matching pair is removed. Other values for the same
 /// key are preserved.
+///
+/// This operation is idempotent and returns `Ok(Nil)` if the pair is absent.
 ///
 pub fn delete_object(
   from table: PersistentBag(k, v),
@@ -316,6 +335,8 @@ pub fn delete_object(
 ///
 /// The table remains open and usable after this call — only the data
 /// is removed. To release the table entirely, use `close`.
+///
+/// This operation is idempotent and returns `Ok(Nil)` if the table is empty.
 ///
 pub fn delete_all(from table: PersistentBag(k, v)) -> Result(Nil, ShelfError) {
   internal.generic_delete_all(table.ets, table.dets, table.strategy)

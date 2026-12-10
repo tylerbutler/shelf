@@ -1,7 +1,8 @@
-/// Internal module — not part of the public API.
-///
-/// Holds the raw ETS and DETS references and shared logic used by
-/// shelf table types.
+//// Internal module — not part of the public API.
+////
+//// Holds the raw ETS and DETS references and shared logic used by
+//// shelf table types.
+
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode.{type Decoder}
 import gleam/result
@@ -61,10 +62,10 @@ pub fn build_entry_decoder(
   decode.success(#(key, value))
 }
 
-/// Stream DETS entries through the decoder and insert into ETS one at a time.
+/// Decode DETS entries and bulk insert them into ETS in batches of 5,000.
 ///
-/// Uses `dets:foldl` in the FFI to avoid materializing all entries into memory.
-/// Peak memory is ~1x (just the ETS table) instead of ~3x with the bulk approach.
+/// The FFI uses `dets:safe_fixtable/2` to fix DETS during traversal and
+/// `dets:select/3` to start reading chunks without building a full table list.
 /// Any entry that fails decoding causes the load to fail with `TypeMismatch`.
 @internal
 pub fn stream_validate_and_load(

@@ -1,9 +1,10 @@
-/// A simple key-value cache using shelf's PersistentSet (persistent set table).
-///
-/// This example demonstrates the core shelf/set API: opening a table,
-/// inserting and looking up entries, batch operations, persistence,
-/// and cleanup. All reads come from ETS (microsecond latency) while
-/// data is automatically persisted to a DETS file on disk.
+//// A simple key-value cache using shelf's PersistentSet (persistent set table).
+////
+//// This example demonstrates the core shelf/set API: opening a table,
+//// inserting and looking up entries, batch operations, persistence,
+//// and cleanup. All reads come from ETS (microsecond latency) while
+//// data is automatically persisted to a DETS file on disk.
+
 import gleam/dynamic/decode
 import gleam/int
 import gleam/io

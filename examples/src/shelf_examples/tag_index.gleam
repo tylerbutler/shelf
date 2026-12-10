@@ -1,12 +1,13 @@
-/// Tag Index — demonstrates shelf's PersistentBag (persistent bag table).
-///
-/// A bag table allows multiple distinct values per key. Duplicate key-value
-/// pairs are silently ignored, but the same key can map to many different
-/// values. This makes bags ideal for inverted indexes, tagging systems, and
-/// any one-to-many relationship.
-///
-/// Scenario: We maintain a tag→article index where each tag (String) maps
-/// to one or more article IDs (Int).
+//// Tag Index — demonstrates shelf's PersistentBag (persistent bag table).
+////
+//// A bag table allows multiple distinct values per key. Duplicate key-value
+//// pairs are silently ignored, but the same key can map to many different
+//// values. This makes bags ideal for inverted indexes, tagging systems, and
+//// any one-to-many relationship.
+////
+//// Scenario: We maintain a tag→article index where each tag (String) maps
+//// to one or more article IDs (Int).
+
 import gleam/dynamic/decode
 import gleam/int
 import gleam/io

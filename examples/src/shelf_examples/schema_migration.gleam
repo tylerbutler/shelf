@@ -1,26 +1,27 @@
-/// Schema migration example: how to evolve key/value types between
-/// application versions without losing existing data.
-///
-/// **Scenario**: an older version of the app stored sessions as plain
-/// `String` user IDs. The new version wants to store them as
-/// `#(String, Int)` pairs (user ID + creation timestamp). Opening the
-/// new code against the old DETS file would fail with
-/// `Error(TypeMismatch(...))` because the new value decoder rejects
-/// the old data.
-///
-/// The procedure walks through the canonical 6-step migration:
-///
-///   1. Open the OLD DETS file as a temporary shelf table with the OLD
-///      decoders so existing entries pass validation.
-///   2. Read every entry with `to_list` (or `fold` for very large tables).
-///   3. Transform the value into the new shape.
-///   4. Write the transformed entries to a NEW path with the NEW decoders.
-///   5. Atomically replace the old DETS file with the new one
-///      (`simplifile.rename` is a POSIX rename on the same filesystem).
-///   6. Reopen the (now-migrated) file with the new decoders for normal use.
-///
-/// See https://shelf.tylerbutler.com/advanced/schema-migration/ for the
-/// prose version.
+//// Schema migration example: how to evolve key/value types between
+//// application versions without losing existing data.
+////
+//// **Scenario**: an older version of the app stored sessions as plain
+//// `String` user IDs. The new version wants to store them as
+//// `#(String, Int)` pairs (user ID + creation timestamp). Opening the
+//// new code against the old DETS file would fail with
+//// `Error(TypeMismatch(...))` because the new value decoder rejects
+//// the old data.
+////
+//// The procedure walks through the canonical 6-step migration:
+////
+////   1. Open the OLD DETS file as a temporary shelf table with the OLD
+////      decoders so existing entries pass validation.
+////   2. Read every entry with `to_list` (or `fold` for very large tables).
+////   3. Transform the value into the new shape.
+////   4. Write the transformed entries to a NEW path with the NEW decoders.
+////   5. Atomically replace the old DETS file with the new one
+////      (`simplifile.rename` is a POSIX rename on the same filesystem).
+////   6. Reopen the (now-migrated) file with the new decoders for normal use.
+////
+//// See https://shelf.tylerbutler.com/advanced/schema-migration/ for the
+//// prose version.
+
 import gleam/dynamic/decode
 import gleam/int
 import gleam/io
