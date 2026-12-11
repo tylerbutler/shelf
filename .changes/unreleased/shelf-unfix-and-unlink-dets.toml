@@ -1,7 +1,0 @@
-package = "shelf"
-kind = "Fixed"
-body = """
-Unfix and unlink DETS tables when reload fails.
-
-Failed reloads from decode errors or decoder crashes now release
-`dets:safe_fixtable` and unlink the owner process from the DETS worker."""
