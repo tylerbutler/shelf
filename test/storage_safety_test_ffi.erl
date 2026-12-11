@@ -15,7 +15,9 @@ with_directory(Fun) ->
         integer_to_list(erlang:unique_integer([positive, monotonic]))])),
     ok = file:make_dir(Directory),
     ok = file:change_mode(Directory, 8#700),
-    try Fun(Directory)
+    %% /tmp can be a symlink (macOS); expectations use the resolved path.
+    {ok, Resolved} = shelf_ffi:validate_path(Directory, <<"/">>),
+    try Fun(Resolved)
     after ok = file:del_dir_r(Directory)
     end.
 
@@ -339,9 +341,10 @@ open_with_finish_open_failure(Path) ->
     end.
 
 registry_contains_path(Path) ->
+    {ok, Canonical} = shelf_ffi:validate_path(Path, <<"/">>),
     case ets:whereis(shelf_dets_registry) of
         undefined -> false;
-        _ -> ets:member(shelf_dets_registry, Path)
+        _ -> ets:member(shelf_dets_registry, Canonical)
     end.
 
 has_open_dets_for_path(Path) ->

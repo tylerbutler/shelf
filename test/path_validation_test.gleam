@@ -41,10 +41,13 @@ pub fn sibling_directory_with_shared_prefix_is_rejected_test() -> Nil {
 }
 
 pub fn filesystem_root_accepts_absolute_and_relative_descendants_test() -> Nil {
-  assert shelf.validate_path("/tmp/root.dets", "/") == Ok("/tmp/root.dets")
-  assert shelf.validate_path("tmp/root.dets", "/") == Ok("/tmp/root.dets")
-  assert shelf.validate_path("/../../tmp/root.dets", "/")
-    == Ok("/tmp/root.dets")
+  use directory <- fixture.with_directory()
+  let expected = Ok(directory <> "/root.dets")
+  let relative = string.drop_start(directory, 1) <> "/root.dets"
+  assert shelf.validate_path(directory <> "/root.dets", "/") == expected
+  assert shelf.validate_path(relative, "/") == expected
+  assert shelf.validate_path("/../.." <> directory <> "/root.dets", "/")
+    == expected
 }
 
 pub fn filesystem_root_opens_absolute_and_relative_descendants_test() -> Nil {
