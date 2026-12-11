@@ -1,3 +1,0 @@
-package = "shelf"
-kind = "Fixed"
-body = "Classify DETS 2 GB limit errors as FileSizeLimitExceeded, report save filesystem failures as FileError, and make WriteThrough update_counter and insert_new write DETS first."
