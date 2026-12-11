@@ -302,7 +302,7 @@ pub fn insert_list(
 /// Returns `Error(KeyAlreadyPresent)` if the key exists.
 ///
 /// In WriteThrough mode, uniqueness is checked in ETS first, then DETS
-/// is written, then ETS. Public WriteThrough tables serialize this whole
+/// is written with an insert-new check, then ETS. Public WriteThrough tables serialize this whole
 /// operation unless CallerManaged coordination is selected.
 ///
 pub fn insert_new(
@@ -320,7 +320,7 @@ pub fn insert_new(
         True -> Error(shelf.KeyAlreadyPresent)
         False -> {
           use _ <- result.try(
-            internal.dets_insert(table.ets, table.dets, #(key, value)),
+            internal.dets_insert_new(table.ets, table.dets, #(key, value)),
           )
           internal.insert(table.ets, table.dets, #(key, value))
         }
@@ -438,9 +438,9 @@ pub fn sync(table: PersistentSet(k, v)) -> Result(Nil, ShelfError) {
 /// let assert Ok(3) = set.update_counter(in: table, key: "hits", increment: 2)
 /// ```
 ///
-/// In WriteThrough mode, the ETS atomic increment happens first, then DETS
-/// is updated. A reader can see the new value before a failed DETS write
-/// rolls it back.
+/// In WriteThrough mode, DETS is written first with the current ETS value plus
+/// the increment, then the ETS atomic increment runs. A failed DETS write
+/// leaves ETS unchanged.
 pub fn update_counter(
   in table: PersistentSet(k, Int),
   key key: k,
@@ -450,15 +450,11 @@ pub fn update_counter(
     internal.WriteBack -> ffi_update_counter(table.ets, key, amount)
     internal.WriteThrough | internal.SerializedWriteThrough(_) -> {
       use <- internal.with_access(table.ets, table.strategy, internal.Write)
-      use new_value <- result.try(ffi_update_counter(table.ets, key, amount))
-      case internal.dets_insert(table.ets, table.dets, #(key, new_value)) {
-        Ok(Nil) -> Ok(new_value)
-        Error(e) -> {
-          // Undo ETS change to maintain consistency
-          let _ = ffi_update_counter(table.ets, key, -amount)
-          Error(e)
-        }
-      }
+      use old_value <- result.try(ffi_lookup_set(table.ets, key))
+      use _ <- result.try(
+        internal.dets_insert(table.ets, table.dets, #(key, old_value + amount)),
+      )
+      ffi_update_counter(table.ets, key, amount)
     }
   }
 }

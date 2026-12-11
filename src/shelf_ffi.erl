@@ -12,7 +12,7 @@
     update_counter/3,
     dets_fold_into_ets_strict/3,
     validate_owner/1, validate_write_access/1,
-    dets_insert/3, dets_insert_list/3,
+    dets_insert/3, dets_insert_new/3, dets_insert_list/3,
     dets_delete_key/3, dets_delete_object/4, dets_delete_all/2,
     reload_atomic/3,
     validate_path/2, cleanup_snapshot/2,
@@ -1113,7 +1113,7 @@ save(Ets, {shelf_dets, _Owner, _Lifetime, Guardian} = Dets) ->
                             {error, TempReason} ->
                                 %% Keep the save error's native failure detail,
                                 %% as for a failed snapshot/open/rename below.
-                                {error, translate_error({badmatch, {error, TempReason}})}
+                                {error, translate_error(TempReason)}
                         end
                 end
             catch
@@ -1172,7 +1172,10 @@ safe_save_impl(Ets, Dets, OrigPath, TmpPath, Type, TmpName) ->
         %% 4. Close original DETS
         ok = dets:close(Dets),
         %% 5. Atomic rename (POSIX guarantees this is atomic)
-        ok = file:rename(TmpPath, OrigPath),
+        case file:rename(TmpPath, OrigPath) of
+            ok -> ok;
+            {error, RenameReason} -> throw({file_error, OrigPath, RenameReason})
+        end,
         case snapshot_request(Guardian, confirm_snapshot) of
             ok -> ok;
             {error, ConfirmationError} ->
@@ -1330,6 +1333,19 @@ dets_insert_validated(Dets, Object) ->
         _:Reason -> {error, translate_error(Reason)}
     end.
 
+dets_insert_new(Ets, Dets, Object) ->
+    case check_write_access(Ets) of
+        ok ->
+            try dets:insert_new(Dets, Object) of
+                true -> {ok, nil};
+                false -> {error, key_already_present};
+                {error, Reason} -> {error, translate_error(Reason)}
+            catch
+                _:Reason -> {error, translate_error(Reason)}
+            end;
+        {error, _} = Error -> Error
+    end.
+
 dets_insert_list(Ets, Dets, Objects) ->
     dets_insert(Ets, Dets, Objects).
 
@@ -1390,10 +1406,12 @@ translate_error(table_closed) -> table_closed;
 translate_error(badarg) -> table_closed;
 translate_error({file_error, _, enoent}) -> {file_error, <<"File not found">>};
 translate_error({file_error, _, eacces}) -> {file_error, <<"Permission denied">>};
-translate_error({file_error, _, enospc}) -> file_size_limit_exceeded;
+translate_error({no_more_space_on_file, _}) -> file_size_limit_exceeded;
+translate_error({file_error, _, enospc}) -> {file_error, <<"No space left on device">>};
 translate_error({file_error, _, Reason}) ->
     {file_error, format_term(Reason)};
 translate_error({error, Reason}) -> translate_error(Reason);
+translate_error({badmatch, {error, Reason}}) -> translate_error(Reason);
 translate_error(Reason) ->
     {erlang_error, format_term(Reason)}.
 

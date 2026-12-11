@@ -284,8 +284,7 @@ pub fn preserves_panic_detail_when_final_close_also_fails_test() -> Nil {
   test_helper.make_directory_writable(directory)
   let assert Ok(#(original, guardian, monitor, save_result)) =
     process.receive(captured, within: 1000)
-  let assert Error(shelf.ErlangError(save_detail)) = save_result
-  assert string.contains(save_detail, "eacces")
+  assert save_result == Error(shelf.FileError("Permission denied"))
   let assert Error(shelf.ErlangError(panic_detail)) = result
   assert string.contains(
     panic_detail,
@@ -372,15 +371,12 @@ fn assert_failed_final_close(
   test_helper.make_directory_writable(directory)
   let assert Ok(#(original, guardian, monitor, save_result)) =
     process.receive(captured, within: 1000)
-  let assert Error(shelf.ErlangError(detail)) = save_result
-  assert string.contains(detail, "eacces")
+  assert save_result == Error(shelf.FileError("Permission denied"))
   case callback_result {
     Ok(Nil) -> {
       // Each save now acquires a different private snapshot location, so
       // its failure detail includes a different attempted path.
-      let assert Error(shelf.ErlangError(close_detail)) = result
-      assert string.contains(close_detail, "eacces")
-      assert string.contains(close_detail, directory)
+      assert result == Error(shelf.FileError("Permission denied"))
     }
     Error(error) -> {
       assert result == Error(error)
@@ -439,8 +435,7 @@ fn assert_cleanup_after_recovery_reopen_fails(
       process.send(captured, #(table, guardian, monitor, dets))
       Ok(Nil)
     })
-  let assert Error(shelf.ErlangError(detail)) = result
-  assert string.contains(detail, "eisdir")
+  assert result == Error(shelf.FileError("eisdir"))
   let assert Ok(#(original, guardian, monitor, dets)) =
     process.receive(captured, within: 1000)
   assert dets_is_closed(dets)
