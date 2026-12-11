@@ -95,15 +95,16 @@ without going through the actor. Public WriteThrough also supports
 
 ## Why is my first `open()` slow on a large table?
 
-The DETS → ETS load streams every entry through your decoders and inserts
-into ETS in batches. Both decode work and insert work scale linearly with
-the number of entries on disk, so opening a table with millions of
-entries can take noticeable wall time. Batch loading avoids a full-table
-list, but memory use still depends on entry size, ETS storage, and decoder
-work. Reload also keeps a scratch table until the transfer completes.
+The DETS → ETS load decodes each entry on disk and inserts the decoded
+entries into ETS in batches. With a similar cost per entry, decode work
+scales with the number of entries. Insert work can grow faster than that
+for a `bag`: ETS checks for duplicate key-value pairs, so many distinct
+values under one key can make loading slower than the same number of
+entries spread across many keys. See [Open cost for large key groups](/guides/bag-tables/#open-cost-for-large-key-groups).
 
-This is by design — see
-[Memory cost on open and reload](/advanced/persistence-operations/#memory-cost-on-open-and-reload).
+Batch loading avoids a full-table list, but memory use still depends on
+entry size, ETS storage, and decoder work. Reload also keeps a scratch
+table until the transfer completes. See [Memory cost on open and reload](/advanced/persistence-operations/#memory-cost-on-open-and-reload).
 
 Mitigations:
 

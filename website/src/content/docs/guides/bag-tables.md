@@ -32,6 +32,19 @@ let config =
 let assert Ok(table) = bag.open_config(config: config, key: decode.string, value: decode.string)
 ```
 
+### Open cost for large key groups
+
+When you open an existing bag, shelf decodes its DETS entries and inserts
+them into ETS in batches. ETS checks each pair against values it already
+holds for the same key to avoid storing duplicates. As a group of distinct
+values gets larger, each new insertion can take more work. A bag with
+10,000 values under one key can take much longer to open than a bag with
+10,000 keys and one value per key.
+
+If you plan to use a bag as an index, measure open time with representative
+persisted data. Include the largest groups of values you expect under a
+single key. An average group size can hide a few keys with many values.
+
 ## Writing Data
 
 ```gleam
