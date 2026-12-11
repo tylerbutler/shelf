@@ -41,7 +41,7 @@ jobs:
               },
               '.github/workflows/shelf-pr-caretaker.lock.yml': {
                 name: 'Shelf PR Caretaker',
-                events: ['pull_request_review', 'workflow_dispatch'],
+                events: ['workflow_dispatch'],
                 title: /^Shelf caretaker #([1-9][0-9]*)$/,
                 type: 'PR',
                 bots: ['tylerbutler-release-bot', 'copilot', 'copilot-swe-agent'],
@@ -54,8 +54,7 @@ jobs:
             };
             const route = routes[run.path];
             if (!route || run.name !== route.name || !route.events.includes(run.event) ||
-                (!['pull_request_target', 'pull_request_review'].includes(run.event) &&
-                  run.head_branch !== 'main')) {
+                (run.event !== 'pull_request_target' && run.head_branch !== 'main')) {
               core.notice('Skipping failure report: unexpected workflow, event, or branch');
               return;
             }
