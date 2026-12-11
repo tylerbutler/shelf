@@ -1,0 +1,60 @@
+name: Shelf Caretaker Review Scan
+
+on:
+  schedule:
+    - cron: "7 * * * *"
+
+permissions: {}
+
+concurrency:
+  group: shelf-caretaker-scan
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.repository == 'tylerbutler/shelf' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    outputs:
+      has_candidates: ${{ steps.discover.outputs.has_candidates }}
+      targets: ${{ steps.discover.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - id: discover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Do not replay historical reviews from before this intake path.
+          SHELF_CARETAKER_SINCE: "2026-12-10T23:30:00Z"
+        run: python3 .github/scripts/shelf_pr_caretaker.py discover
+
+  caretaker:
+    needs: discover
+    if: needs.discover.outputs.has_candidates == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.discover.outputs.targets) }}
+    uses: ./.github/workflows/shelf-pr-caretaker.lock.yml
+    permissions:
+      actions: read
+      checks: write
+      contents: read
+      copilot-requests: write
+      pull-requests: read
+    with:
+      pr_number: ${{ format('{0}', matrix.target.pr) }}
+      review_id: ${{ format('{0}', matrix.target.review) }}
+      base_sha: ${{ matrix.target.base }}
+      head_sha: ${{ matrix.target.head }}
+    secrets:
+      RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
