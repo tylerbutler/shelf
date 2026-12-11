@@ -2,7 +2,7 @@ name: Shelf Caretaker Review Scan
 
 on:
   schedule:
-    - cron: "7,22,37,52 * * * *"
+    - cron: "7 * * * *"
 
 permissions: {}
 

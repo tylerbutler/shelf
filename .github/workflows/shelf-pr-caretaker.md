@@ -284,7 +284,7 @@ If no verified fix is possible, use `report-only`, a concise reason, and `[]`.
 Do not execute, commit, publish, reply, or resolve threads.
 
 The initial-review publisher calls this workflow directly. The trusted-main scan
-checks for external submissions every 15 minutes. A review must still be
+checks for external submissions once an hour. A review must still be
 actionable and on the current head when the publisher checks it. The verifier
 uses main's test harness and only accepts edits to changed source files. A
 successful commit does not close review threads; resolution requires a separate
