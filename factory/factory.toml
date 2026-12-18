@@ -1,0 +1,150 @@
+# Shelf owns CI and publication. Acme manages release intent and the ruleset snapshot.
+[acme]
+schema_version = 0
+repository = "tylerbutler/shelf"
+profile = "library"
+languages = ["gleam"]
+autonomy = "L3"
+solo = true
+
+[acme.toolchain.acme]
+bootstrap = false
+target_version = "0.8.0"
+
+[acme.toolchain.gh_aw]
+version = "v1.4.8"
+
+[acme.budget]
+enforce_monthly = false
+enforce_ai_credits = true
+max_ai_credits_per_run = 0
+reason = "Shelf manages its agent workflows outside Acme."
+
+[acme.engines.intake]
+engine = "copilot"
+token_secret = "GH_PAT"
+
+[acme.engines.build_cloud]
+engine = "copilot"
+model = "gpt-6.1-sol"
+token_secret = "GH_PAT"
+
+[acme.engines.review]
+engine = "copilot"
+enabled = false
+model_policy = "different-from-builder"
+
+[acme.modules.intake]
+enabled = false
+gate = "issue-form"
+staged = true
+workflow_enabled = false
+roles = ["admin"]
+needs = ["labels", "issue-forms"]
+provides = ["triaged-issue"]
+
+[acme.modules.spec]
+enabled = false
+implementation = "human"
+gate = "owner-ready-for-agent"
+needs = ["triaged-issue"]
+provides = ["approved-spec"]
+
+[acme.modules.build_cloud]
+enabled = false
+gate = "owner-ready-for-agent"
+staged = true
+workflow_enabled = false
+assignment_enabled = false
+token_secret = "GH_PAT"
+token_configured = false
+token_verified = false
+max_repositories = 1
+max_pull_requests = 1
+target_minutes = 59
+needs = ["approved-spec", "ci"]
+provides = ["draft-pr"]
+
+[acme.modules.ci]
+enabled = true
+management = "existing"
+gate = "required-status-check"
+required_checks = ["Docs", "Test", "PR Title", "Changelog"]
+commands = []
+step_names = []
+provides = ["ci"]
+
+[acme.github.repository]
+allow_auto_merge = true
+has_wiki = true
+has_projects = true
+delete_branch_on_merge = true
+allow_merge_commit = false
+allow_squash_merge = true
+allow_rebase_merge = false
+
+[acme.github.ruleset]
+name = "Branch protections"
+target_ref = "~DEFAULT_BRANCH"
+required_linear_history = true
+dismiss_stale_reviews_on_push = false
+required_review_thread_resolution = false
+required_status_checks = [
+  { context = "Docs", integration_id = 15368 },
+  { context = "Test", integration_id = 15368 },
+  { context = "PR Title", integration_id = 15368 },
+  { context = "Changelog", integration_id = 15368 },
+]
+bypass_actors = [{ actor_type = "RepositoryRole", actor_id = 5, bypass_mode = "pull_request" }]
+
+[acme.modules.merge]
+enabled = true
+implementation = "human"
+gate = "required-ci-and-resolved-threads"
+required_approvals = 0
+require_extra_approval_for_unattributed_changes = true
+auto_merge = false
+needs = ["ci"]
+provides = ["merged-pr"]
+
+[acme.modules.review]
+enabled = false
+
+[acme.modules.holdout]
+enabled = false
+
+[acme.modules.build_local]
+enabled = false
+
+[acme.modules.release]
+enabled = false
+
+[acme.modules.release_intent]
+enabled = true
+implementation = "trellis"
+
+[acme.modules.release_intent.trellis]
+release_mode = "hex"
+base_branch = "main"
+release_branch = "release/pending"
+
+[acme.modules.ops]
+enabled = false
+
+[acme.risk]
+default = "human-merge"
+auto_merge = []
+human_merge = ["**"]
+never_agent = [
+  "**/.env",
+  "**/.env.*",
+  "secrets/**",
+  "credentials/**",
+]
+path_gate_enforced = false
+
+[acme.bootstrap]
+milestone = "existing-ci"
+golden_source = "tylerbutler/shelf"
+live_loop_verified = false
+deferred = ["Acme agent workflows"]

@@ -1,0 +1,144 @@
+name: Changelog
+on:
+  pull_request:
+    branches:
+      - main
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  changelog:
+    name: Changelog
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out trusted base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Preserve trusted mise config
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f .mise.toml && ! -L .mise.toml && ! -e mise.toml && ! -L mise.toml ]]; then
+            config=".mise.toml"
+          elif [[ -f mise.toml && ! -L mise.toml && ! -e .mise.toml && ! -L .mise.toml ]]; then
+            config="mise.toml"
+          else
+            echo "Expected exactly one regular root mise config." >&2
+            exit 1
+          fi
+          cp -- "$config" "$RUNNER_TEMP/acme-trusted-mise.toml"
+          {
+            printf 'MISE_CONFIG_FILE=%s\n' "$RUNNER_TEMP/acme-trusted-mise.toml"
+            printf 'MISE_GLOBAL_CONFIG_FILE=%s\n' "$RUNNER_TEMP/acme-trusted-mise.toml"
+            printf 'MISE_IGNORED_CONFIG_PATHS=%s\n' "$GITHUB_WORKSPACE"
+          } >> "$GITHUB_ENV"
+      - name: Write isolated Python config
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' 'python 3.11.13' > "$RUNNER_TEMP/.tool-versions"
+      - name: Provision isolated Python TOML parser
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # ratchet:jdx/mise-action@v5
+        env:
+          MISE_CONFIG_FILE: ${{ runner.temp }}/.tool-versions
+          MISE_GLOBAL_CONFIG_FILE: ${{ runner.temp }}/.tool-versions
+          MISE_CEILING_PATHS: ${{ runner.temp }}
+          MISE_IGNORED_CONFIG_PATHS: ${{ github.workspace }}
+        with:
+          working_directory: ${{ runner.temp }}
+          experimental: false
+      - name: Validate trusted Trellis pin before setup
+        id: trusted-version
+        shell: bash
+        run: |
+          set -euo pipefail
+          python_bin="$(MISE_CONFIG_FILE="$RUNNER_TEMP/.tool-versions" MISE_GLOBAL_CONFIG_FILE="$RUNNER_TEMP/.tool-versions" MISE_CEILING_PATHS="$RUNNER_TEMP" MISE_IGNORED_CONFIG_PATHS="$GITHUB_WORKSPACE" mise -C "$RUNNER_TEMP" which python3)"
+          case "$python_bin" in *$'\n'*) echo "Python path contains a newline." >&2; exit 1 ;; esac
+          [[ "$python_bin" = /* && -x "$python_bin" ]]
+          printf 'ACME_PYTHON_BIN=%s\n' "$python_bin" >> "$GITHUB_ENV"
+          version="$("$python_bin" - "$RUNNER_TEMP/acme-trusted-mise.toml" <<'PY'
+          import re, sys, tomllib
+          with open(sys.argv[1], "rb") as config_file:
+              document = tomllib.load(config_file)
+          tools = document.get("tools", {})
+          short = tools.get("trellis")
+          qualified = tools.get("github:tylerbutler/trellis")
+          if short is not None and qualified is not None:
+              raise SystemExit("Trusted mise config must not define both Trellis identifiers.")
+          tool = qualified if qualified is not None else short
+          version = tool if isinstance(tool, str) else tool.get("version") if isinstance(tool, dict) else None
+          if not isinstance(version, str) or not re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?", version):
+              raise SystemExit("Trusted mise config must define one exact Trellis version.")
+          print(version)
+          PY
+          )"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Set up trusted tools
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # ratchet:jdx/mise-action@v5
+      - name: Verify installed Trellis pin
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.trusted-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual="$(mise ls --current --json | jq -er '[to_entries[] | select(.key == "trellis" or .key == "github:tylerbutler/trellis") | .value[]] | if length == 1 then .[0].requested_version else error("expected one Trellis version") end')"
+          [[ "$actual" == "$EXPECTED_VERSION" ]]
+      - name: Resolve trusted Trellis and Gleam binaries
+        id: trusted-tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          trellis_bin="$(mise which trellis)"
+          gleam_bin="$(mise which gleam)"
+          case "$trellis_bin$gleam_bin" in *$'\n'*) echo "Tool path contains a newline." >&2; exit 1 ;; esac
+          [[ "$trellis_bin" = /* && -x "$trellis_bin" ]]
+          [[ "$gleam_bin" = /* && -x "$gleam_bin" ]]
+          {
+            printf 'TRELLIS_BIN=%s\n' "$trellis_bin"
+            printf 'TRELLIS_GLEAM_BIN=%s\n' "$gleam_bin"
+          } >> "$GITHUB_ENV"
+      - name: Check out pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run trusted Trellis against pull request files
+        id: trellis-check
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TRELLIS_BIN: ${{ env.TRELLIS_BIN }}
+          TRELLIS_GLEAM_BIN: ${{ env.TRELLIS_GLEAM_BIN }}
+        run: |
+          set +e
+          "$TRELLIS_BIN" doctor --no-update-check > "$RUNNER_TEMP/trellis-doctor.txt" 2>&1
+          doctor_status=$?
+          "$TRELLIS_BIN" changelog check --base "$BASE_SHA" --head "$HEAD_SHA" --format json --no-update-check > "$RUNNER_TEMP/trellis-changelog.json" 2>&1
+          changelog_status=$?
+          printf 'doctor_status=%s\n' "$doctor_status" >> "$GITHUB_OUTPUT"
+          printf 'changelog_status=%s\n' "$changelog_status" >> "$GITHUB_OUTPUT"
+      - name: Build safe sticky comment
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        shell: bash
+        env:
+          CHECK_OUTCOME: ${{ steps.trellis-check.outcome }}
+          DOCTOR_STATUS: ${{ steps.trellis-check.outputs.doctor_status }}
+          CHANGELOG_STATUS: ${{ steps.trellis-check.outputs.changelog_status }}
+        run: |
+          "${ACME_PYTHON_BIN:-python3}" -c 'import html, os, pathlib, re; esc=lambda s: re.sub(r"@", "@\u200b", re.sub(r"([\\`*_{}\[\]()#+.!|>])", r"\\\1", html.escape(s, quote=False))); root=pathlib.Path(os.environ["RUNNER_TEMP"]); read_report=lambda name: (root/name).read_text(encoding="utf-8", errors="replace") if (root/name).is_file() else "No report produced (an earlier step failed)."; doctor=read_report("trellis-doctor.txt"); changelog=read_report("trellis-changelog.json"); doctor_status=os.environ.get("DOCTOR_STATUS") or "unavailable"; changelog_status=os.environ.get("CHANGELOG_STATUS") or "unavailable"; body="<!-- acme-changelog-check -->\n## Trellis changelog check\n\nDoctor exit: "+esc(doctor_status)+"\n\nChangelog exit: "+esc(changelog_status)+"\n\n### Doctor report\n\n"+esc(doctor)+"\n\n### Changelog report\n\n"+esc(changelog); (root/"trellis-changelog-comment.md").write_text(body+"\n", encoding="utf-8")'
+      - name: Post or update changelog comment
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        uses: marocchino/sticky-pull-request-comment@c3e6139e1aa911ef0265c0fbefdcf036f68acdfe # ratchet:marocchino/sticky-pull-request-comment@v4.0.2
+        with:
+          header: acme-changelog-check
+          path: ${{ runner.temp }}/trellis-changelog-comment.md
+      - name: Fail when Trellis checks fail
+        if: steps.trellis-check.outputs.doctor_status != '0' || steps.trellis-check.outputs.changelog_status != '0'
+        shell: bash
+        run: exit 1
