@@ -1,8 +1,7 @@
 name: Release
 
 on:
-  push:
-    branches: [main]
+  # release-intent.yml handles pushes. Keep merge recovery and manual overrides here.
   pull_request:
     types: [closed]
     branches: [main]

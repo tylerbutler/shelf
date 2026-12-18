@@ -1,0 +1,130 @@
+name: Release intent
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  resolve-release-version:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      authorized: ${{ steps.ref.outputs.authorized }}
+      trellis-version: ${{ steps.trusted-version.outputs.version }}
+    steps:
+      - name: Check release target ref
+        id: ref
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REQUESTED_REF: ${{ github.ref }}
+          TRELLIS_BASE_BRANCH: main
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" && "$TRELLIS_BASE_BRANCH" != "main" ]]; then
+            printf 'authorized=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$REQUESTED_REF" != "refs/heads/$TRELLIS_BASE_BRANCH" ]]; then
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              echo "Dispatch must target the configured Trellis base branch." >&2
+              exit 1
+            fi
+            printf 'authorized=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf 'authorized=true\n' >> "$GITHUB_OUTPUT"
+      - name: Check out requested ref
+        if: steps.ref.outputs.authorized == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Write isolated Python config
+        if: steps.ref.outputs.authorized == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' 'python 3.11.13' > "$RUNNER_TEMP/.tool-versions"
+      - name: Provision isolated Python TOML parser
+        if: steps.ref.outputs.authorized == 'true'
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # ratchet:jdx/mise-action@v5
+        env:
+          MISE_CONFIG_FILE: ${{ runner.temp }}/.tool-versions
+          MISE_GLOBAL_CONFIG_FILE: ${{ runner.temp }}/.tool-versions
+          MISE_CEILING_PATHS: ${{ runner.temp }}
+          MISE_IGNORED_CONFIG_PATHS: ${{ github.workspace }}
+        with:
+          working_directory: ${{ runner.temp }}
+          experimental: false
+      - name: Validate trusted mise config and Trellis pin
+        id: trusted-version
+        if: steps.ref.outputs.authorized == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f .mise.toml && ! -L .mise.toml && ! -e mise.toml && ! -L mise.toml ]]; then
+            config=".mise.toml"
+          elif [[ -f mise.toml && ! -L mise.toml && ! -e .mise.toml && ! -L .mise.toml ]]; then
+            config="mise.toml"
+          else
+            echo "Expected exactly one regular root mise config." >&2
+            exit 1
+          fi
+          cp -- "$config" "$RUNNER_TEMP/acme-trusted-mise.toml"
+          {
+            printf 'MISE_CONFIG_FILE=%s\n' "$RUNNER_TEMP/acme-trusted-mise.toml"
+            printf 'MISE_GLOBAL_CONFIG_FILE=%s\n' "$RUNNER_TEMP/acme-trusted-mise.toml"
+            printf 'MISE_IGNORED_CONFIG_PATHS=%s\n' "$GITHUB_WORKSPACE"
+          } >> "$GITHUB_ENV"
+          python_bin="$(MISE_CONFIG_FILE="$RUNNER_TEMP/.tool-versions" MISE_GLOBAL_CONFIG_FILE="$RUNNER_TEMP/.tool-versions" MISE_CEILING_PATHS="$RUNNER_TEMP" MISE_IGNORED_CONFIG_PATHS="$GITHUB_WORKSPACE" mise -C "$RUNNER_TEMP" which python3)"
+          case "$python_bin" in *$'\n'*) echo "Python path contains a newline." >&2; exit 1 ;; esac
+          [[ "$python_bin" = /* && -x "$python_bin" ]]
+          version="$("$python_bin" - "$RUNNER_TEMP/acme-trusted-mise.toml" <<'PY'
+          import re, sys, tomllib
+          with open(sys.argv[1], "rb") as config_file:
+              document = tomllib.load(config_file)
+          tools = document.get("tools", {})
+          short = tools.get("trellis")
+          qualified = tools.get("github:tylerbutler/trellis")
+          if short is not None and qualified is not None:
+              raise SystemExit("Trusted mise config must not define both Trellis identifiers.")
+          tool = qualified if qualified is not None else short
+          version = tool if isinstance(tool, str) else tool.get("version") if isinstance(tool, dict) else None
+          if not isinstance(version, str) or not re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?", version):
+              raise SystemExit("Trusted mise config must define one exact Trellis version.")
+          print(version)
+          PY
+          )"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Set up trusted project tools
+        if: steps.ref.outputs.authorized == 'true'
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # ratchet:jdx/mise-action@v5
+      - name: Verify installed Trellis pin
+        if: steps.ref.outputs.authorized == 'true'
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.trusted-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual="$(mise ls --current --json | jq -er '[to_entries[] | select(.key == "trellis" or .key == "github:tylerbutler/trellis") | .value[]] | if length == 1 then .[0].requested_version else error("expected one Trellis version") end')"
+          [[ "$actual" == "$EXPECTED_VERSION" ]]
+  prepare:
+    needs: resolve-release-version
+    if: needs.resolve-release-version.outputs.authorized == 'true'
+    uses: tylerbutler/actions/.github/workflows/trellis-release.yml@b4980d28d8c7ad0044fc2d3fdff208cb5aa2a112 # ratchet:tylerbutler/actions/.github/workflows/trellis-release.yml@main
+    permissions:
+      contents: write
+      pull-requests: read
+      statuses: write
+    with:
+      phase: prepare
+      trellis_version: ${{ needs.resolve-release-version.outputs.trellis-version }}
+      base: main
+      release_branch: release/pending
+      release_mode: hex
+    secrets:
+      app_id: ${{ secrets.RELEASE_APP_ID }}
+      app_private_key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}

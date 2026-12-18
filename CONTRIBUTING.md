@@ -100,7 +100,6 @@ Published Hex packages do not yet have archive build provenance. Gleam
 Independent exports can differ in timestamps and dependency metadata
 order. Release provenance needs publisher support to capture the submitted
 bytes and recover them on retries, or to reproduce the full archive.
-The release workflow remains unchanged.
 
 ## Changelogs and publication
 
@@ -118,16 +117,29 @@ The `[tools.trellis.changelog]` table in `gleam.toml` defines the change kinds
 and version bumps. Development-only changes need no entry; the PR check
 warns about missing entries and fails on invalid fragments.
 
-On a push to `main`, the pinned Trellis release coordinator creates or updates
-a release PR on `release/pending`. The coordinator calls Trellis directly.
-Trellis 1.3.0 preserves the pending release intent and skips unchanged
-preparations. After you merge that PR, the coordinator checks out its merge
-commit, publishes Shelf to Hex, and then creates the `v<version>` tag and
+Acme 0.8.0 manages `changelog-check.yml`, `release-intent.yml`, and the
+local ruleset snapshot in `.github/rulesets/main.json`. Edit
+`factory/factory.toml` and run `acme sync` to regenerate them. Use
+`acme sync --check` to check for drift. Shelf maintains its own build,
+test, and publication workflows.
+
+The `Changelog` check runs when you open, reopen, or push commits to a
+PR against `main`, including a draft or release PR. On a release PR,
+Trellis can warn about missing entries because it already moved the
+fragments into the changelog. Do not add replacement fragments.
+
+On a push to `main`, the Release intent workflow calls the Trellis
+coordinator to create or update a PR from `release/pending`. Trellis preserves
+pending release intent and skips unchanged preparations. After you
+merge that PR, the Release workflow checks out its merge commit,
+publishes Shelf to Hex, and then creates the `v<version>` tag and
 GitHub Release. The examples remain workspace members and do not release.
 
-The coordinator queues preparation and publication in one repository-wide
-concurrency group. It records completion in the `trellis/release` commit status
-and blocks the next preparation if the preceding release did not complete.
+Both workflows use the same repository-wide Trellis queue. The Release
+workflow also handles manual overrides and checks for pending changes
+after publication. The coordinator records completion in the
+`trellis/release` commit status and blocks the next preparation if the
+preceding release did not complete.
 For a failed release, retry its original Release workflow run with
 `gh run rerun <run-id> --repo tylerbutler/shelf --failed`. Do not move its tag
 or publish from a newer commit. Trellis skips package versions already on Hex;
