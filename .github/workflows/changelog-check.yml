@@ -72,6 +72,8 @@ jobs:
           version = tool if isinstance(tool, str) else tool.get("version") if isinstance(tool, dict) else None
           if not isinstance(version, str) or not re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?", version):
               raise SystemExit("Trusted mise config must define one exact Trellis version.")
+          if version.removeprefix("v") != "1.9.0":
+              raise SystemExit("Trusted Trellis pin must match the integration version 1.9.0.")
           print(version)
           PY
           )"

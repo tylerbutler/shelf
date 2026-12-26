@@ -117,16 +117,27 @@ The `[tools.trellis.changelog]` table in `gleam.toml` defines the change kinds
 and version bumps. Development-only changes need no entry; the PR check
 warns about missing entries and fails on invalid fragments.
 
-Acme 0.8.0 manages `changelog-check.yml`, `release-intent.yml`, and the
-local ruleset snapshot in `.github/rulesets/main.json`. Edit
-`factory/factory.toml` and run `acme sync` to regenerate them. Use
-`acme sync --check` to check for drift. Shelf maintains its own build,
-test, and publication workflows.
+Acme 0.13.0 reads the schema-1 configuration in `factory/factory.toml`.
+It manages `changelog-check.yml`, `release-intent.yml`, the local ruleset
+snapshot in `.github/rulesets/main.json`, the `needs-human-review` label
+fixture in `.github/labels.yml`, and the Trellis 1.9.0 pin in `.mise.toml`.
+Use the matching Acme binary and run `acme sync` to regenerate these assets.
+Use `acme sync --check` to check for drift. Acme does not install tools or
+apply remote settings. Apply the label fixture only through separately
+approved repository setup. Shelf maintains its own build, test, agent,
+and publication workflows.
+
+The changelog workflow installs tools from the trusted PR base, not the
+PR head. Land the Trellis 1.9.0 pin on `main` before adopting these
+workflows; changing the pin only in the adoption PR does not satisfy
+that check.
 
 The `Changelog` check runs when you open, reopen, or push commits to a
 PR against `main`, including a draft or release PR. On a release PR,
 Trellis can warn about missing entries because it already moved the
 fragments into the changelog. Do not add replacement fragments.
+It does not rerun on `ready_for_review`. Review these differences from
+the previous draft and release-PR exclusions before merging.
 
 On a push to `main`, the Release intent workflow calls the Trellis
 coordinator to create or update a PR from `release/pending`. Trellis preserves
@@ -140,6 +151,9 @@ workflow also handles manual overrides and checks for pending changes
 after publication. The coordinator records completion in the
 `trellis/release` commit status and blocks the next preparation if the
 preceding release did not complete.
+Review shared ownership of `release/pending` before activating the two
+workflows. Merging the managed release-intent workflow activates its
+push trigger; local sync is not live execution evidence.
 For a failed release, retry its original Release workflow run with
 `gh run rerun <run-id> --repo tylerbutler/shelf --failed`. Do not move its tag
 or publish from a newer commit. Trellis skips package versions already on Hex;
