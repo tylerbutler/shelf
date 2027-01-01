@@ -1,0 +1,48 @@
+# Shelf owns CI and publication. Acme manages the Trellis pin and the ruleset
+# snapshot, and checks the release-intent workflows that Trellis generates.
+[acme]
+schema_version = 2
+version = "0.17.0"
+repository = "tylerbutler/shelf"
+
+[acme.modules.toolchain]
+enabled = true
+implementation = "mise"
+
+[acme.modules.ci]
+enabled = true
+management = "existing"
+checks = [
+  { context = "Docs", integration_id = 15368 },
+  { context = "Test", integration_id = 15368 },
+  { context = "PR Title", integration_id = 15368 },
+  { context = "Trellis", integration_id = 15368 },
+]
+
+[acme.github.repository]
+allow_auto_merge = true
+has_wiki = true
+has_projects = true
+delete_branch_on_merge = true
+allow_merge_commit = false
+allow_squash_merge = true
+allow_rebase_merge = false
+
+[acme.github.ruleset]
+name = "Branch protections"
+target_ref = "~DEFAULT_BRANCH"
+required_linear_history = true
+dismiss_stale_reviews_on_push = false
+required_review_thread_resolution = false
+bypass_actors = [{ actor_type = "RepositoryRole", actor_id = 5, bypass_mode = "pull_request" }]
+
+[acme.modules.merge]
+enabled = true
+required_approvals = 0
+require_extra_approval_for_unattributed_changes = true
+
+# Trellis generates these workflows from `[tools.trellis.ci]` in `gleam.toml`.
+# Shelf's release.yml publishes, so the `release` module stays off.
+[acme.modules.release_intent]
+enabled = true
+implementation = "trellis"

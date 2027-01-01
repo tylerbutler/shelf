@@ -31,6 +31,9 @@ resume = true
 auto_pre = true
 skip_unchanged = true
 
+[tools.trellis.ci]
+workflows = ["pr", "prepare"]
+
 [tools.trellis.changelog]
 strictness = "warn"
 header_format = "# Changelog"

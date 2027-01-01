@@ -1,0 +1,28 @@
+{
+  "format_version": 2,
+  "acme_version": "0.17.0",
+  "entries": [
+    {
+      "module": "factory",
+      "path": ".github/labels.yml",
+      "sha256": "a4165a488b68019f1506113414ea902818301aa5ebeab67667fb42bc22264f40"
+    },
+    {
+      "module": "ruleset",
+      "path": ".github/rulesets/main.json",
+      "sha256": "9ccc270fd9980a420a12d9ba87d3023da7eb99ca3ca52af8b4b80f12320cd7fd"
+    }
+  ],
+  "settings": [
+    {
+      "owner": "toolchain",
+      "setting": "trellis",
+      "path": ".mise.toml",
+      "key": [
+        "tools",
+        "github:tylerbutler/trellis"
+      ],
+      "last_value": "1.11.0"
+    }
+  ]
+}
