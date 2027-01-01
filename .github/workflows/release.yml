@@ -1,7 +1,7 @@
 name: Release
 
 on:
-  # release-intent.yml handles pushes. Keep merge recovery and manual overrides here.
+  # trellis-prepare.yml handles pushes. Keep merge recovery and manual overrides here.
   pull_request:
     types: [closed]
     branches: [main]
@@ -24,6 +24,13 @@ permissions:
   contents: write
   pull-requests: read
   statuses: write
+
+# Share the queue of the generated trellis-prepare.yml. The reusable workflow
+# uses a different group name.
+concurrency:
+  group: trellis-release
+  queue: max
+  cancel-in-progress: false
 
 jobs:
   tool-versions:

@@ -1,0 +1,19 @@
+{
+  "format_version": 1,
+  "tools": [
+    {
+      "module": "release_intent",
+      "tool": "trellis",
+      "version": "1.11.0",
+      "generation_options": [
+        "ci",
+        "generate"
+      ],
+      "inputs": {},
+      "outputs": {
+        ".github/workflows/trellis-pr.yml": "154b88b1f0e5df9cb6be084a695c031b686b71702dae54336fb0b0ac222f3389",
+        ".github/workflows/trellis-prepare.yml": "dcc73b2358c2c4c08ec73a4d012ae5df97d394f00cf73e28b200154ee904d960"
+      }
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 {
   "format_version": 2,
-  "acme_version": "0.13.0",
+  "acme_version": "0.17.0",
   "entries": [
     {
       "module": "factory",
@@ -10,29 +10,19 @@
     {
       "module": "ruleset",
       "path": ".github/rulesets/main.json",
-      "sha256": "1f311065e6d72fa604f69e014d08033155a25a4c2feecc8f0f4473f14e28dccf"
-    },
-    {
-      "module": "release_intent",
-      "path": ".github/workflows/changelog-check.yml",
-      "sha256": "07dd46bc8e79f7f589f63668bcfc6b37d8859312a11bc0e2eed4d1c28b85759a"
-    },
-    {
-      "module": "release_intent",
-      "path": ".github/workflows/release-intent.yml",
-      "sha256": "7a81ce096eb0188db866b7442e5b4db44531bc52045ef210e77592fab61c290c"
+      "sha256": "9ccc270fd9980a420a12d9ba87d3023da7eb99ca3ca52af8b4b80f12320cd7fd"
     }
   ],
   "settings": [
     {
-      "owner": "release_intent",
+      "owner": "toolchain",
       "setting": "trellis",
       "path": ".mise.toml",
       "key": [
         "tools",
         "github:tylerbutler/trellis"
       ],
-      "last_value": "1.9.0"
+      "last_value": "1.11.0"
     }
   ]
 }

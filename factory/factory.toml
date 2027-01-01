@@ -1,36 +1,23 @@
-# Shelf owns CI and publication. Acme manages release intent and the ruleset snapshot.
+# Shelf owns CI and publication. Acme manages the Trellis pin and the ruleset
+# snapshot, and checks the release-intent workflows that Trellis generates.
 [acme]
-schema_version = 1
+schema_version = 2
+version = "0.17.0"
 repository = "tylerbutler/shelf"
-profile = "library"
-languages = ["gleam"]
-autonomy = "L3"
-solo = true
 
-[acme.toolchain.acme]
-bootstrap = false
-version = "0.13.0"
-
-[acme.modules.intake]
-enabled = false
-
-[acme.modules.spec]
-enabled = false
-
-[acme.modules.build_cloud]
-enabled = false
+[acme.modules.toolchain]
+enabled = true
+implementation = "mise"
 
 [acme.modules.ci]
 enabled = true
 management = "existing"
-required_checks = [
+checks = [
   { context = "Docs", integration_id = 15368 },
   { context = "Test", integration_id = 15368 },
   { context = "PR Title", integration_id = 15368 },
-  { context = "Changelog", integration_id = 15368 },
+  { context = "Trellis", integration_id = 15368 },
 ]
-commands = []
-step_names = []
 
 [acme.github.repository]
 allow_auto_merge = true
@@ -53,46 +40,9 @@ bypass_actors = [{ actor_type = "RepositoryRole", actor_id = 5, bypass_mode = "p
 enabled = true
 required_approvals = 0
 require_extra_approval_for_unattributed_changes = true
-auto_merge = false
 
-[acme.modules.review]
-enabled = false
-
-[acme.modules.holdout]
-enabled = false
-
-[acme.modules.build_local]
-enabled = false
-
-[acme.modules.release]
-enabled = false
-
+# Trellis generates these workflows from `[tools.trellis.ci]` in `gleam.toml`.
+# Shelf's release.yml publishes, so the `release` module stays off.
 [acme.modules.release_intent]
 enabled = true
 implementation = "trellis"
-
-[acme.modules.release_intent.trellis]
-release_mode = "hex"
-base_branch = "main"
-release_branch = "release/pending"
-
-[acme.modules.ops]
-enabled = false
-
-[acme.risk]
-default = "human-merge"
-auto_merge = []
-human_merge = ["**"]
-never_agent = [
-  "**/.env",
-  "**/.env.*",
-  "secrets/**",
-  "credentials/**",
-]
-path_gate_enforced = false
-
-[acme.bootstrap]
-milestone = "existing-ci"
-golden_source = "tylerbutler/shelf"
-live_loop_verified = false
-deferred = ["Acme agent workflows"]

@@ -36,7 +36,7 @@
           {"context": "Docs", "integration_id": 15368},
           {"context": "Test", "integration_id": 15368},
           {"context": "PR Title", "integration_id": 15368},
-          {"context": "Changelog", "integration_id": 15368}
+          {"context": "Trellis", "integration_id": 15368}
         ]
       }
     }
